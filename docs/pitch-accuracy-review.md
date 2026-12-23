@@ -1,4 +1,46 @@
-# Pitch accuracy review
+# Transcription accuracy review
+
+A transcription can have every pitch right and still be unusable, because notes are late, missing, or invented. This review has two parts. The first measures whole notes. The second is the earlier pitch-only review.
+
+## Notes, timing, and length
+
+A note counts as found only when its pitch is exact and it starts within 80 ms of the true start.
+
+**Generated melodies used during development.** Eight phrases (scales, repeated notes, fast eighths, octave leaps, mixed rhythm, bass) in four synthetic voices.
+
+| | Before | After |
+|---|---|---|
+| Precision (reported notes that were real) | 0.954 | 1.000 |
+| Recall (real notes that were found) | 0.881 | 1.000 |
+| Octave errors | 2 | 0 |
+| Average start error | 31 ms | 13 ms |
+
+The largest failure was repeated notes: three of eight were found in some voices, because the pitch does not change between them.
+
+**Generated melodies not used during development.** Seventy-two notes for each condition: whistle, low voice, barely separated notes, an echoing room, and a noisy room.
+
+| | Before | After |
+|---|---|---|
+| Recall | 0.57 to 0.71 | 1.00 |
+| Average start error | 25 to 39 ms | 6 to 16 ms |
+
+### What this does not show
+
+All of these sounds are synthetic, with cleaner pitch and simpler attacks than a person singing. A perfect score here means no known regressions. It is not an accuracy figure for real voices. No annotated recording of real singing was available.
+
+`examples/audio/recorded-voice-sample.mp3` is mostly short, noisy taps. The earlier version reported 12 notes in it, and the current one reports 2. Neither is musically meaningful.
+
+Chords, full mixes, and very low piano notes are not supported. Lyrics, slides between notes, and heavy vibrato on real voices are untested.
+
+### Reproduction
+
+```bash
+npx vitest run src/services/songTranscription.accuracy.test.ts
+```
+
+The test uses slightly lower thresholds than the scores above, so harmless changes do not fail it.
+
+# Earlier review: pitch only
 
 ## Scope and results
 

@@ -440,7 +440,7 @@ export const TopBar = ({
 
   return (
     <header className="surface-panel px-3 py-3 sm:px-5 sm:py-4">
-      <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(296px,352px)] md:items-start" data-first-impression={isFirstImpression}>
+      <div className={`grid gap-4 ${headerSectionVisible ? 'md:grid-cols-[minmax(0,1fr)_minmax(296px,352px)] md:items-start' : ''}`} data-first-impression={isFirstImpression}>
         <div className="grid min-w-0 content-start gap-4">
           <div className={`flex min-w-0 items-center gap-3 ${headerSectionVisible ? 'border-b border-[var(--border-soft)] pb-3' : ''}`}>
             <div className="surface-panel-strong flex h-11 w-11 items-center justify-center" style={{ borderRadius: '4px' }}>
@@ -467,6 +467,30 @@ export const TopBar = ({
                 <span className="sm:hidden">Install</span>
               </button>
             )}
+            <div aria-label="Edit history" className="flex shrink-0 gap-1" role="group">
+              <button
+                aria-label="Undo"
+                className="control-chip flex h-10 w-10 items-center justify-center"
+                data-ui-sound="action"
+                disabled={!canUndo}
+                onClick={undo}
+                title="Undo (⌘Z or Ctrl+Z)"
+                type="button"
+              >
+                <Undo2 className="h-4 w-4" />
+              </button>
+              <button
+                aria-label="Redo"
+                className="control-chip flex h-10 w-10 items-center justify-center"
+                data-ui-sound="action"
+                disabled={!canRedo}
+                onClick={redo}
+                title="Redo (⇧⌘Z or Ctrl+Shift+Z)"
+                type="button"
+              >
+                <Redo2 className="h-4 w-4" />
+              </button>
+            </div>
             <div className="relative shrink-0" ref={setupMenuRef}>
                 <button
                   aria-expanded={setupMenuOpen}
@@ -480,7 +504,7 @@ export const TopBar = ({
                   type="button"
                 >
                   <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>Setup</span>
+                  <span className="hidden sm:inline">Setup</span>
                   {setupMenuOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
                 </button>
                 {setupMenuOpen && (

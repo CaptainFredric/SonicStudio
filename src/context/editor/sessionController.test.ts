@@ -114,10 +114,79 @@ describe('sessionController', () => {
     });
 
     await expect(controller.importSession({} as File)).resolves.toEqual({ ok: false, reason: 'unrecognized' });
-    expect(sessionWorkflowMocks.saveStudioCheckpoint).toHaveBeenCalledWith(
-      { project: session.project, ui: session.ui },
-      'Before JSON import',
-    );
+    // Nothing was replaced, so no recovery slot is spent on a bad file.
+    expect(sessionWorkflowMocks.saveStudioCheckpoint).not.toHaveBeenCalled();
     expect(setSaveStatus).toHaveBeenCalledWith('error');
+  });
+
+  describe('replacing the open project', () => {
+    const open = (overrides: Partial<Parameters<typeof createSessionController>[0]> = {}) => {
+      const current = createSessionFromTemplate('night-transit');
+      const onWorkReplaced = vi.fn();
+      const dispatchHydrateSession = vi.fn();
+      const controller = createSessionController({
+        currentProject: current.project,
+        currentUi: current.ui,
+        dispatchHydrateSession,
+        onWorkReplaced,
+        resetTransportState: vi.fn(),
+        setLastSavedAt: vi.fn(),
+        setProjectCheckpoints: vi.fn(),
+        setSaveStatus: vi.fn(),
+        ...overrides,
+      });
+      return { controller, current, dispatchHydrateSession, onWorkReplaced };
+    };
+    type Controller = ReturnType<typeof createSessionController>;
+    const other = createSessionFromTemplate('velvet-suite');
+
+    it.each<[string, (controller: Controller) => void]>([
+      ['a blank project', (controller) => controller.newSession()],
+      ['a scene', (controller) => controller.loadSessionTemplate('beat-lab')],
+      ['a saved session', (controller) => controller.openSavedSession(other)],
+      ['a transcription', (controller) => controller.loadTranscribedSession(other)],
+    ])('keeps a recovery point before opening %s', (_name, replace) => {
+      const { controller, current, dispatchHydrateSession, onWorkReplaced } = open();
+      sessionWorkflowMocks.saveStudioCheckpoint.mockImplementationOnce(((session: unknown, label: string) => (
+        [{ id: 'one', label, session }]
+      )) as never);
+      replace(controller);
+
+      expect(sessionWorkflowMocks.saveStudioCheckpoint).toHaveBeenCalledOnce();
+      expect(onWorkReplaced).toHaveBeenCalledWith({
+        projectName: current.project.metadata.name,
+        recoveryPointSaved: true,
+      });
+      expect(dispatchHydrateSession).toHaveBeenCalledOnce();
+    });
+
+    it('says so when storage is full and no recovery point was kept', () => {
+      const { controller, onWorkReplaced } = open();
+      controller.newSession();
+      expect(onWorkReplaced).toHaveBeenCalledWith(expect.objectContaining({ recoveryPointSaved: false }));
+    });
+
+    it('protects sounds that were changed before any notes were written', () => {
+      const blank = createSessionFromTemplate('blank-grid');
+      const { controller, onWorkReplaced } = open({
+        currentProject: blank.project,
+        currentUi: blank.ui,
+        hasEdits: () => true,
+      });
+      controller.newSession();
+      expect(onWorkReplaced).toHaveBeenCalledOnce();
+    });
+
+    it('stays quiet when there is nothing to lose', () => {
+      const untouched = open({ isCurrentProjectUntouched: () => true });
+      untouched.controller.newSession();
+      const blank = createSessionFromTemplate('blank-grid');
+      const empty = open({ currentProject: blank.project, currentUi: blank.ui });
+      empty.controller.newSession();
+
+      expect(sessionWorkflowMocks.saveStudioCheckpoint).not.toHaveBeenCalled();
+      expect(untouched.onWorkReplaced).not.toHaveBeenCalled();
+      expect(empty.onWorkReplaced).not.toHaveBeenCalled();
+    });
   });
 });

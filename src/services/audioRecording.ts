@@ -7,6 +7,7 @@
 // control values that the capture UI can expose. The capture analysis
 // profile tunes how eagerly the detector locks a pitch.
 
+import { chooseRecorderMimeType } from '../utils/recordingFormat';
 import type { CaptureAnalysisProfile } from '../project/preferences';
 import {
   getTrackVoicePresetDefinitions,
@@ -72,6 +73,8 @@ export interface LiveCaptureFrame {
 }
 
 export interface RecordingResult {
+  /** The audio was captured but could not be read for pitch or level. */
+  analysisFailed?: boolean;
   blob: Blob;
   brightness: number;
   clarity: number;
@@ -1072,12 +1075,21 @@ export class AudioRecorder {
   private mediaRecorder: MediaRecorder | null = null;
   private chunks: Blob[] = [];
   private lastLiveEmitAt = 0;
+  private finished: Promise<void> = Promise.resolve();
+  private interruptedListener: (() => void) | null = null;
+  private stopping = false;
   private stream: MediaStream | null = null;
   private startedAt = 0;
   private pitchThreshold = DEFAULT_CAPTURE_PITCH_THRESHOLD;
 
   public onLiveUpdate(listener: ((frame: LiveCaptureFrame) => void) | null): void {
     this.liveListener = listener;
+  }
+
+  /** Called when recording ends without stop() or cancel(), such as when the
+   *  microphone is disconnected. stop() still returns what was captured. */
+  public onInterrupted(listener: (() => void) | null): void {
+    this.interruptedListener = listener;
   }
 
   // Tune how eagerly the pitch tracker locks a read. Driven by the capture
@@ -1145,6 +1157,7 @@ export class AudioRecorder {
     // auto gain mangle sustained musical tones and pump the level, both of
     // which throw off pitch and loudness analysis. A raw signal is captured
     // far more accurately.
+    this.stopping = false;
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         autoGainControl: false,
@@ -1153,16 +1166,24 @@ export class AudioRecorder {
       },
     });
     this.chunks = [];
-    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : '';
-    this.mediaRecorder = mime ? new MediaRecorder(this.stream, { mimeType: mime }) : new MediaRecorder(this.stream);
-    this.mediaRecorder.ondataavailable = (event) => {
+    const mimeType = chooseRecorderMimeType();
+    const recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+    this.mediaRecorder = recorder;
+    recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) this.chunks.push(event.data);
     };
-    this.mediaRecorder.start();
+    // The browser also stops a recorder on its own, for example when the
+    // microphone is unplugged. Remembering that it finished means the audio
+    // captured so far can still be used.
+    this.finished = new Promise((resolve) => {
+      recorder.onstop = () => resolve();
+      recorder.onerror = () => resolve();
+    });
+    void this.finished.then(() => {
+      if (this.mediaRecorder === recorder && !this.stopping) this.interruptedListener?.();
+    });
+    // Collect audio as it arrives, so an interruption loses at most a moment.
+    recorder.start(250);
     this.startedAt = Date.now();
 
     try {
@@ -1190,24 +1211,15 @@ export class AudioRecorder {
   public async stop(): Promise<RecordingResult> {
     const recorder = this.mediaRecorder;
     if (!recorder) throw new Error('Not currently recording.');
-    const done = new Promise<Blob>((resolve, reject) => {
-      recorder.onstop = () => {
-        try {
-          const blob = new Blob(this.chunks, { type: recorder.mimeType || 'audio/webm' });
-          resolve(blob);
-        } catch (error) {
-          reject(error);
-        }
-      };
-      recorder.onerror = (event) => reject(event);
-    });
-    recorder.stop();
-    const blob = await done;
-    this.stopLiveAnalysis();
-    this.stream?.getTracks().forEach((track) => track.stop());
-    this.stream = null;
-    this.mediaRecorder = null;
     const durationSeconds = (Date.now() - this.startedAt) / 1000;
+    this.stopping = true;
+    if (recorder.state !== 'inactive') recorder.stop();
+    await this.finished;
+    const blob = new Blob(this.chunks, { type: recorder.mimeType || 'audio/webm' });
+    this.releaseInput();
+    if (blob.size === 0) {
+      throw new Error('No sound reached the recorder. Check that the right microphone is selected, then try again.');
+    }
 
     // Decode and analyze
     let detectedPitchHz: number | null = null;
@@ -1218,8 +1230,9 @@ export class AudioRecorder {
     let rmsDb = -Infinity;
     let suggestions: CaptureSuggestion[] = [];
     let transientDensity = 0;
+    let analysisFailed = false;
+    const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
     try {
-      const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
       const arrayBuffer = await blob.arrayBuffer();
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
       const frame = analyzeCaptureFrame({
@@ -1236,11 +1249,14 @@ export class AudioRecorder {
       rmsDb = frame.rmsDb;
       suggestions = frame.suggestions;
       transientDensity = frame.transientDensity;
-      audioCtx.close().catch(() => {});
     } catch (error) {
+      // The recording itself is fine. Hand it back and say the reading failed.
+      analysisFailed = true;
       if (typeof console !== 'undefined') {
         console.warn('SonicStudio: analysis failed', error);
       }
+    } finally {
+      audioCtx.close().catch(() => {});
     }
 
     const primarySuggestion = suggestions[0] ?? buildCaptureSuggestions({
@@ -1277,6 +1293,7 @@ export class AudioRecorder {
     };
 
     return {
+      analysisFailed,
       blob,
       brightness,
       clarity,
@@ -1292,14 +1309,19 @@ export class AudioRecorder {
     };
   }
 
-  public cancel(): void {
-    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
-      try { this.mediaRecorder.stop(); } catch { /* ignore */ }
-    }
+  private releaseInput(): void {
     this.stopLiveAnalysis();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.stream = null;
     this.mediaRecorder = null;
+  }
+
+  public cancel(): void {
+    this.stopping = true;
+    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try { this.mediaRecorder.stop(); } catch { /* ignore */ }
+    }
+    this.releaseInput();
     this.chunks = [];
   }
 }

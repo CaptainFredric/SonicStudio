@@ -46,12 +46,12 @@ import {
   NOTE_GATE_FINE_STEP,
   NOTE_GATE_GRID_STEP,
   NOTE_GATE_JUMP_STEP,
-  NOTE_GATE_MAX,
   NOTE_GATE_MEDIUM_STEP,
   NOTE_GATE_MIN,
   NOTE_GATE_PRESETS,
   buildMidiWindow,
   clampNoteGate,
+  noteGateSliderMax,
   snapNoteGate,
 } from '../utils/noteEditing';
 import { useMediaQuery } from '../utils/useMediaQuery';
@@ -1544,7 +1544,7 @@ const PianoRollEditor = ({ track }: { track: Track }) => {
                                 background: track.color,
                                 boxShadow: 'inset 0 0 0 1px rgba(15, 23, 42, 0.16)',
                                 opacity: 0.9,
-                                width: `${Math.max(10, Math.min((stepCellWidth * NOTE_GATE_MAX) - 6, (activeEvent.gate * stepCellWidth) - 6))}px`,
+                                width: `${Math.max(10, Math.min((stepCellWidth * (stepsPerPattern - stepIndex)) - 6, (activeEvent.gate * stepCellWidth) - 6))}px`,
                                 touchAction: 'none',
                               }}
                               title="Drag up or down for pitch, left or right to move in time. Shift+drag for velocity, Alt+drag to stack a copy, Ctrl+drag to erase a sweep. Right-click for options."
@@ -1587,7 +1587,7 @@ const PianoRollEditor = ({ track }: { track: Track }) => {
                                 });
                               }}
                               style={{
-                                left: `${Math.max(10, Math.min((stepCellWidth * NOTE_GATE_MAX) - 14, (activeEvent.gate * stepCellWidth) - 14))}px`,
+                                left: `${Math.max(10, Math.min((stepCellWidth * (stepsPerPattern - stepIndex)) - 14, (activeEvent.gate * stepCellWidth) - 14))}px`,
                                 width: '10px',
                               }}
                               title="Drag to change note length"
@@ -2067,7 +2067,7 @@ const PianoRollEditor = ({ track }: { track: Track }) => {
                 <input
                   className="mt-3"
                   disabled={!selectedNote || normalizedSelectedNoteIndex === null}
-                  max={NOTE_GATE_MAX}
+                  max={noteGateSliderMax(selectedNote?.gate ?? 1)}
                   min={NOTE_GATE_MIN}
                   aria-label="Selected note length"
                   onChange={(event) => normalizedSelectedNoteIndex !== null && updateStepEvent(track.id, selectedStepIndex, normalizedSelectedNoteIndex, { gate: clampNoteGate(Number(event.target.value)) })}

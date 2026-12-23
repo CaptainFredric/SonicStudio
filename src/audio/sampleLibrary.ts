@@ -87,3 +87,18 @@ export const getSamplePresetMeta = (preset: SamplePreset) => SAMPLE_LIBRARY[pres
 export const getSampleUrl = (preset: SamplePreset) => `${import.meta.env.BASE_URL}${SAMPLE_LIBRARY[preset].path}`;
 
 export const MAX_CUSTOM_SAMPLE_BYTES = 1_500_000;
+
+/**
+ * Short identity for a custom sample, so the engine can tell when a lane's
+ * audio was replaced. Comparing names or lengths is not enough: two takes of
+ * the same length are common.
+ */
+export const sampleFingerprint = (dataUrl: string | undefined): string => {
+  if (!dataUrl) return 'preset';
+  const stride = Math.max(1, Math.floor(dataUrl.length / 2048));
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < dataUrl.length; index += stride) {
+    hash = Math.imul(hash ^ dataUrl.charCodeAt(index), 0x01000193);
+  }
+  return `${dataUrl.length}-${(hash >>> 0).toString(36)}`;
+};

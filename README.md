@@ -19,7 +19,8 @@ The current build supports an actual writing flow:
 3. shape lanes with synth and sample sources
 4. bounce a mix to WAV
 5. import and export MIDI
-6. recover safely with checkpoints and snapshots
+6. record a sound or hum a melody, and use it in the song
+7. recover safely with checkpoints and snapshots
 
 ## Current capabilities
 
@@ -29,7 +30,9 @@ The current build supports an actual writing flow:
 4. MIDI import and scoped MIDI export
 5. WAV bounce with scope selection, print targets, analysis, and bounce history
 6. Master presets, master snapshots, track sound recall, and recovery checkpoints
-7. A genre-spanning starter library with a featured scene that rotates daily, plus compressed share links that reopen a session in one click
+7. Microphone recording that keeps the original audio and turns it into a playable, tuned sample lane
+8. Melody transcription into editable notes. It reads one line at a time and is not meant for chords or full mixes
+9. A genre-spanning starter library with a featured scene that rotates daily, plus compressed share links that reopen a session in one click
 
 ## Current architecture
 
@@ -46,7 +49,7 @@ The codebase is now split around a few real boundaries:
 5. `src/context/editor/reducer/*`
    Domain reducer ownership split across UI, project, track source, note-event editing, note-pattern editing, clip-pattern step editing, clip-pattern event editing, automation, transforms, track structure, arranger, and history action maps, plus reducer utilities and editor state types.
 6. `src/context/editor/transportController.ts`
-   Playback, recording, preview, and transport reset orchestration for the provider layer.
+   Playback, recording the mix, preview, and transport reset orchestration for the provider layer.
 7. `src/context/editor/renderController.ts`
    Provider-facing mix, stem, MIDI, and bounce-history orchestration.
 8. `src/context/editor/sessionController.ts`
@@ -83,11 +86,14 @@ context as well. The remaining targets are smaller and more contained:
 ## Quick start
 
 1. Start the dev server or open the hosted build
-2. Use the launch surface to open a real scene, start blank, or import MIDI
+2. Use the Library to open a scene, start blank, import MIDI, or transcribe a melody
 3. Load `Beat Lab` for rhythm work or `Night Transit` for a fuller song sketch
 4. Open the Arrangement panel in the sequencer to inspect clips and sections
 5. Open the Notes panel for tighter pitch and gate editing
-6. Export MIDI from the Setup menu, or bounce a WAV from Output settings
+6. Use Capture to record a sound, then choose "Play it as an instrument"
+7. Export MIDI from the Setup menu, or bounce a WAV from Output settings
+
+Work is saved in this browser only. Save a session file to back it up or move it.
 
 ## Run locally
 
@@ -133,7 +139,7 @@ npm run build
 
 `npm run lint` runs the TypeScript compiler and ESLint (typescript-eslint plus the React hooks rules); `npm test` runs the Vitest suite; `npm run build` type-checks and produces the production bundle.
 
-Current test coverage includes reducer invariants, arranger selector and interaction logic, clip mutation helpers, note edit hydration, MIDI round trips, transport-controller behavior, render workflow behavior, session workflow behavior, explicit route resolution, controller-level render and restore seams, component render smoke tests, the share-link codec and lazy-load retry, and registry integrity checks that build every starter scene and validate every voice preset.
+Current test coverage includes reducer invariants, arranger selector and interaction logic, clip mutation helpers, note edit hydration, MIDI round trips, transport-controller behavior, render workflow behavior, session workflow behavior, explicit route resolution, controller-level render and restore seams, recording and transcription (against generated audio), component render smoke tests, the share-link codec and lazy-load retry, and registry integrity checks that build every starter scene and validate every voice preset.
 
 ## Documentation map
 

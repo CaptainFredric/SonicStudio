@@ -1,8 +1,10 @@
 import * as Tone from 'tone';
 
+import { downloadBlob } from '../utils/export';
+import { recordingExtension } from '../utils/recordingFormat';
 import { humanizeTime, humanizeVelocity } from '../utils/humanize';
 
-import { getSamplePresetMeta, getSampleUrl } from './sampleLibrary';
+import { getSamplePresetMeta, getSampleUrl, sampleFingerprint } from './sampleLibrary';
 import { findFirstPlayableStepInLoop, hasPlayableStepAt, isTrackAudible, lastActivePatternStep, resolvePatternStepForPlayback } from './playbackResolver';
 import { latencyHintForMode, lookaheadForMode, shouldCapSampleRate } from './schedulerTiming';
 import type { AudioStabilityMode } from '../project/preferences';
@@ -706,18 +708,11 @@ export class ToneEngine {
     }
   }
 
-  public async stopRecording(download = true) {
+  public async stopRecording(fileStem = 'sonicstudio-mix') {
     if (this.recorder?.state === 'started') {
       const recording = await this.recorder.stop();
 
-      if (download) {
-        const url = URL.createObjectURL(recording);
-        const anchor = document.createElement('a');
-        anchor.download = 'sonic_studio_obsidian.webm';
-        anchor.href = url;
-        anchor.click();
-      }
-
+      downloadBlob(recording, `${fileStem}.${recordingExtension(recording.type)}`);
       return recording;
     }
 
@@ -731,7 +726,13 @@ export class ToneEngine {
     };
   }
 
-  public previewTrack(track: Track, note: string, sampleSliceIndex?: number, velocity: number = 0.88) {
+  public previewTrack(
+    track: Track,
+    note: string,
+    sampleSliceIndex?: number,
+    velocity: number = 0.88,
+    timing: { delaySeconds?: number; gate?: number } = {},
+  ) {
     if (!this.isInitialized) {
       return;
     }
@@ -742,13 +743,13 @@ export class ToneEngine {
     const graph = this.ensureTrackGraph(previewTrackClone);
     this.applyTrackGraphState(graph, previewTrackClone);
     const previewNote: NoteEvent = {
-      gate: track.source.engine === 'sample' ? 2 : track.type === 'pad' ? 2.5 : 1.25,
+      gate: timing.gate ?? (track.source.engine === 'sample' ? 2 : track.type === 'pad' ? 2.5 : 1.25),
       note,
       sampleSliceIndex,
       velocity,
     };
 
-    this.triggerTrack(graph, previewTrackClone, previewNote, Tone.now() + 0.02);
+    this.triggerTrack(graph, previewTrackClone, previewNote, Tone.now() + (timing.delaySeconds ?? 0.02));
   }
 
   public previewReferenceNote(note: string) {
@@ -806,7 +807,7 @@ export class ToneEngine {
     // every track graph in the new routing (per-track Freeverb vs shared bus).
     const reverbTag = this.sharedReverb ? ':sr1' : ':sr0';
     return (track.source.engine === 'sample'
-      ? `${track.type}:sample:${track.source.customSampleName ?? track.source.samplePreset}:${track.source.customSampleDataUrl?.length ?? 0}`
+      ? `${track.type}:sample:${track.source.samplePreset}:${sampleFingerprint(track.source.customSampleDataUrl)}:${track.source.customSampleRootNote ?? ''}`
       : `${track.type}:synth`) + reverbTag;
   }
 
@@ -905,8 +906,8 @@ export class ToneEngine {
       source.sampleTriggerMode,
       source.activeSampleSlice ?? 'none',
       source.sampleSlices.length,
-      source.customSampleName ?? '',
-      source.customSampleDataUrl?.length ?? 0,
+      sampleFingerprint(source.customSampleDataUrl),
+      source.customSampleRootNote ?? '',
     ].join('|');
   }
 
@@ -1188,7 +1189,9 @@ export class ToneEngine {
       samplePlayerAvailableAt: samplePlayers.map(() => 0),
       samplePlayerCursor: 0,
       samplePlayers,
-      sampleRootNote: sampleMeta?.rootNote ?? null,
+      sampleRootNote: (track.source.customSampleDataUrl ? track.source.customSampleRootNote : undefined)
+        ?? sampleMeta?.rootNote
+        ?? null,
       sourceInput,
       trackStateSignature: '',
       type: track.type,

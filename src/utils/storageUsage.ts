@@ -22,7 +22,7 @@ const OTHER_LABEL = 'Other settings';
 const CATEGORY_MATCHERS: Array<{ test: (key: string) => boolean; label: string }> = [
   { test: (key) => key === 'sonicstudio:session:v1', label: 'Current session' },
   { test: (key) => key === 'sonicstudio:checkpoints:v1', label: 'Recovery checkpoints' },
-  { test: (key) => key === 'sonicstudio:scoresheets:v1', label: 'Scoresheets' },
+  { test: (key) => key === 'sonicstudio:scoresheets:v1', label: 'Saved sessions' },
   { test: (key) => key === 'sonicstudio:recorded-notes:v1', label: 'Recorded notes' },
   { test: (key) => key.startsWith('sonicstudio:note-string'), label: 'Captured strings' },
   { test: (key) => key === 'sonicstudio:pattern-segments:v1', label: 'Pattern segments' },

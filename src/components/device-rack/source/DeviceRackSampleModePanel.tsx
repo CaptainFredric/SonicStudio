@@ -25,6 +25,7 @@ export const DeviceRackSampleModePanel = ({
         onChange={(event) => onSetTrackSource({
           customSampleDataUrl: undefined,
           customSampleName: undefined,
+          customSampleRootNote: undefined,
           samplePreset: event.target.value as TrackSource['samplePreset'],
         })}
         value={track.source.samplePreset}

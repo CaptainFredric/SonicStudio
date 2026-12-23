@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createBlankProject, createTwilightFrameProject, createLateHoursProject } from '../project/schema';
+import { createBlankProject, createLateHoursProject, createStepEvent, createTwilightFrameProject } from '../project/schema';
 import { detectKey, detectPatternKeyDrift, laneFitness } from './keyDetector';
 
 describe('detectKey', () => {
@@ -29,15 +29,14 @@ describe('detectKey', () => {
   });
 
   it('skips drum lanes so kick/snare/hat noise does not poison the histogram', () => {
-    // The Blank Grid template seeds drums in C1 and a few melodic
-    // events. Without the drum filter the result would land on C
-    // simply because kick is loud and constant; verify the detector
-    // either reads the melodic lanes or stays uncertain rather than
-    // returning a spurious major / minor.
+    // Drums are written as C1. Counting them would pull every loop toward C.
     const project = createBlankProject();
-    const result = detectKey(project.tracks);
-    expect(result).toBeDefined();
-    expect(result.noteCount).toBeGreaterThan(0);
+    const lane = (type: string) => project.tracks.find((track) => track.type === type)!;
+    for (const step of [0, 4, 8, 12]) lane('kick').patterns[0][step] = [createStepEvent('C1')];
+    expect(detectKey(project.tracks).noteCount).toBe(0);
+
+    lane('bass').patterns[0][0] = [createStepEvent('D2')];
+    expect(detectKey(project.tracks).noteCount).toBe(1);
   });
 
   it('exposes a 0..1 confidence on every result', () => {

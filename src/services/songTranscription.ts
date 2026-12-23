@@ -32,6 +32,7 @@ import {
   type TransportMode,
   type TransportSettings,
 } from '../project/schema';
+import { NOTE_GATE_MAX } from '../utils/noteEditing';
 import { detectPitchYin } from '../utils/pitchDetection';
 
 // --- Tunable analysis constants -------------------------------------------
@@ -44,6 +45,15 @@ const TARGET_RATE = 12000;
 const WINDOW = 1536;
 /** Hop between analysis frames in samples (~40 ms at 12 kHz). */
 const HOP = 480;
+/** Loudness envelope used for note timing. The pitch window is far too long
+ *  (128 ms) to say *when* a note started, so timing comes from this instead. */
+const ENVELOPE_WINDOW = 256; // ~21 ms
+const ENVELOPE_HOP = 60; // 5 ms
+/** A dip-then-rise this large inside one held pitch means the note was
+ *  played again (6 dB). */
+const REATTACK_RATIO = 2;
+/** Anything shorter than this is a click or a slide between notes. */
+const MIN_NOTE_SECONDS = 0.075;
 /** Leave headroom around bass E1 and violin A6 so vibrato never crosses
  *  a hard boundary and forces a harmonic or subharmonic instead. */
 const MIN_HZ = 35;
@@ -67,10 +77,18 @@ export interface TranscriptionNote {
   durationSteps: number;
   /** Loudness-derived velocity, 0..1. */
   velocity: number;
+  /** When the note was heard, in seconds after the first note. Kept so the
+   *  tempo can change without listening again. Editing a note's position or
+   *  length by hand removes these, and the grid position takes over. */
+  startSeconds?: number;
+  durationSeconds?: number;
 }
 
 export interface TranscriptionResult {
   notes: TranscriptionNote[];
+  /** Silence before the first note. Step 0 is the first note, not the moment
+   *  recording started. */
+  leadInSeconds?: number;
   /** Estimated tempo. The UI lets the user confirm or override this. */
   bpm: number;
   durationSeconds: number;
@@ -325,65 +343,45 @@ const smoothPitchTrack = (frames: FrameAnalysis[]): FrameAnalysis[] => {
 };
 
 /**
- * Fold isolated octave errors back toward the surrounding pitch. Even with
- * YIN, a tracker occasionally reports a frame one octave off (the difference
- * function dips almost as hard at twice the true period). Those slips show up
- * as a jump of close to a whole number of octaves away from the local pitch,
- * so we fold them back. But if the shift *persists* for several frames we treat
- * it as a real octave move and let the running reference follow it, so genuine
- * octave leaps in a melody survive.
+ * Fold brief octave errors back toward the surrounding pitch. Even with YIN, a
+ * tracker occasionally reports a few frames one octave off. The whole take is
+ * available, so each steady run of frames is judged by its full length: a short
+ * run that sits an exact octave from its neighbour is a slip, and a run that
+ * holds is a real leap and is left alone from its first frame.
  */
 export const correctOctaveJumps = (frames: FrameAnalysis[]): FrameAnalysis[] => {
-  const REF_WINDOW = 7;
   const SUSTAIN_FRAMES = 4;
-  const recent: number[] = []; // recent corrected midis, for a robust reference
-  let lastShift = 0;
-  let sustainCount = 0;
-
-  return frames.map((frame, index) => {
-    if (frame.midi === null) {
-      return frame;
+  interface Run { end: number; pitch: number; start: number }
+  const runs: Run[] = [];
+  frames.forEach((frame, index) => {
+    if (frame.midi === null) return;
+    const last = runs.at(-1);
+    if (last && index === last.end && Math.abs(frame.midi - last.pitch) < 1) {
+      last.end = index + 1;
+      last.pitch = median(frames.slice(last.start, last.end).map((entry) => entry.midi as number));
+      return;
     }
-    if (recent.length === 0) {
-      // Avoid letting a brief overtone at the attack become the reference
-      // for the entire opening. Require a stable following pitch before
-      // correcting an initial octave; other intervals remain untouched.
-      const following = frames.slice(index + 1, index + 1 + SUSTAIN_FRAMES);
-      const pitches = following.flatMap(entry => entry.midi === null ? [] : [entry.midi]);
-      const reference = pitches.length === SUSTAIN_FRAMES && Math.max(...pitches) - Math.min(...pitches) < 1
-        ? median(pitches) : frame.midi;
-      const offset = Math.round((reference - frame.midi) / 12) * 12;
-      const corrected = offset !== 0 && Math.abs(frame.midi + offset - reference) < 1 ? frame.midi + offset : frame.midi;
-      recent.push(corrected);
-      return { ...frame, midi: corrected };
-    }
-
-    const ref = median(recent);
-    const dev = frame.midi - ref;
-    const octaves = Math.round(dev / 12);
-    const residual = Math.abs(dev - octaves * 12);
-    // Only near-exact octave offsets look like slips; a fifth or sixth is a
-    // real interval and must be left alone (residual stays large for those).
-    const shift = octaves !== 0 && residual < 2 ? -octaves * 12 : 0;
-
-    if (shift !== 0 && shift === lastShift) {
-      sustainCount += 1;
-    } else if (shift !== 0) {
-      sustainCount = 1;
-    } else {
-      sustainCount = 0;
-    }
-    lastShift = shift;
-
-    // Fold the slip back, unless it has held long enough to be a real move.
-    const corrected = shift !== 0 && sustainCount < SUSTAIN_FRAMES ? frame.midi + shift : frame.midi;
-
-    recent.push(corrected);
-    if (recent.length > REF_WINDOW) {
-      recent.shift();
-    }
-    return { midi: corrected, rms: frame.rms };
+    runs.push({ end: index + 1, pitch: frame.midi, start: index });
   });
+
+  const corrected = frames.map((frame) => ({ ...frame }));
+  runs.forEach((run, index) => {
+    if (run.end - run.start >= SUSTAIN_FRAMES) return;
+    // Only touching neighbours count: across a rest there is no "same note".
+    const previous = runs[index - 1]?.end === run.start ? runs[index - 1] : undefined;
+    const next = runs[index + 1]?.start === run.end ? runs[index + 1] : undefined;
+    const reference = [previous, next]
+      .filter((candidate): candidate is Run => candidate !== undefined)
+      .sort((left, right) => (right.end - right.start) - (left.end - left.start))[0];
+    if (!reference || reference.end - reference.start <= run.end - run.start) return;
+    const octaves = Math.round((run.pitch - reference.pitch) / 12);
+    if (octaves === 0 || Math.abs(run.pitch - reference.pitch - octaves * 12) >= 1) return;
+    for (let frame = run.start; frame < run.end; frame += 1) {
+      corrected[frame].midi = (corrected[frame].midi as number) - octaves * 12;
+    }
+    run.pitch -= octaves * 12;
+  });
+  return corrected;
 };
 
 // --- Tempo estimation -----------------------------------------------------
@@ -446,7 +444,7 @@ export const estimateTempo = (frames: FrameAnalysis[], hopSeconds: number): { bp
 
 // --- Note segmentation ----------------------------------------------------
 
-interface RawNote {
+export interface RawNote {
   midi: number;
   startSeconds: number;
   durationSeconds: number;
@@ -527,6 +525,209 @@ export const segmentNotes = (frames: FrameAnalysis[], hopSeconds: number): RawNo
   return notes;
 };
 
+// --- Note timing ----------------------------------------------------------
+
+/** Loudness over time at 5 ms steps, each value centred on its own moment. */
+export const measureEnvelope = (samples: Float32Array): Float32Array => {
+  const energy = new Float64Array(samples.length + 1);
+  for (let i = 0; i < samples.length; i += 1) {
+    energy[i + 1] = energy[i] + samples[i] * samples[i];
+  }
+  const out = new Float32Array(Math.ceil(samples.length / ENVELOPE_HOP));
+  for (let i = 0; i < out.length; i += 1) {
+    const from = Math.max(0, i * ENVELOPE_HOP - ENVELOPE_WINDOW / 2);
+    const to = Math.min(samples.length, i * ENVELOPE_HOP + ENVELOPE_WINDOW / 2);
+    out[i] = Math.sqrt(Math.max(0, energy[to] - energy[from]) / Math.max(1, to - from));
+  }
+  return out;
+};
+
+/**
+ * Replace the pitch tracker's coarse note boundaries with measured ones.
+ *
+ * `segmentNotes` knows *which* pitch was held but only roughly when: its frames
+ * are 128 ms long and it cannot see the same note being played twice in a row.
+ * Here the loudness envelope decides. A clear rise marks the attack, a dip and
+ * rise inside one pitch splits it into two notes, and the tail ends where the
+ * sound actually fades.
+ */
+export const refineNoteTiming = (
+  notes: RawNote[],
+  envelope: Float32Array,
+  workingRate: number,
+): RawNote[] => {
+  const envSeconds = ENVELOPE_HOP / workingRate;
+  const windowSeconds = WINDOW / workingRate;
+  const toIndex = (seconds: number) => clamp(Math.round(seconds / envSeconds), 0, Math.max(0, envelope.length - 1));
+  const peakBetween = (from: number, to: number) => {
+    let best = from;
+    for (let i = from; i <= to; i += 1) if (envelope[i] > envelope[best]) best = i;
+    return best;
+  };
+  const dipBetween = (from: number, to: number) => {
+    let best = from;
+    for (let i = from; i <= to; i += 1) if (envelope[i] <= envelope[best]) best = i;
+    return best;
+  };
+  const riseAfter = (dip: number, peak: number) => {
+    const target = envelope[dip] + (envelope[peak] - envelope[dip]) * 0.3;
+    let index = dip;
+    while (index < peak && envelope[index] < target) index += 1;
+    return index;
+  };
+
+  const refined: RawNote[] = [];
+  notes.forEach((note, noteIndex) => {
+    const next = notes[noteIndex + 1];
+    const previousEnd = refined.length > 0
+      ? refined[refined.length - 1].startSeconds + MIN_NOTE_SECONDS
+      : 0;
+    const from = toIndex(Math.max(previousEnd, note.startSeconds - 0.02));
+    const firstPeak = peakBetween(from, toIndex(note.startSeconds + windowSeconds + 0.08));
+    const firstDip = dipBetween(from, firstPeak);
+    const isAttack = envelope[firstPeak] > envelope[firstDip] * REATTACK_RATIO;
+    // Without an attack the pitch simply slid to a new note, which the tracker
+    // notices once half of its window has crossed over.
+    const start = isAttack
+      ? riseAfter(firstDip, firstPeak)
+      : note.startSeconds < HOP / workingRate
+        ? 0
+        : toIndex(note.startSeconds + (windowSeconds - HOP / workingRate) / 2);
+
+    // The next note's own search begins at its first frame, so stop there.
+    const lastFrameEnd = note.startSeconds + note.durationSeconds - HOP / workingRate + windowSeconds;
+    const limit = toIndex(next && next.startSeconds < lastFrameEnd
+      ? next.startSeconds + windowSeconds / 2
+      : lastFrameEnd);
+    const loudest = envelope[peakBetween(Math.min(start, limit), limit)];
+
+    // Split at every re-attack inside the held pitch.
+    const starts = [start];
+    const reach = Math.round(0.07 / envSeconds);
+    const minGap = Math.round(MIN_NOTE_SECONDS / envSeconds);
+    for (let i = start + minGap; i < limit - minGap; i += 1) {
+      const isDip = envelope[i] <= envelope[i - 1] && envelope[i] < envelope[i + 1];
+      if (!isDip || dipBetween(Math.max(start, i - 6), Math.min(limit, i + 6)) !== i) continue;
+      const before = envelope[peakBetween(Math.max(start, i - reach), i)];
+      const after = peakBetween(i, Math.min(limit, i + reach));
+      if (
+        envelope[after] > envelope[i] * REATTACK_RATIO
+        && before > envelope[i] * 1.15
+        && envelope[after] > loudest * 0.35
+      ) {
+        const attack = riseAfter(i, after);
+        if (attack - starts[starts.length - 1] >= minGap) starts.push(attack);
+      }
+    }
+
+    starts.forEach((segmentStart, index) => {
+      const segmentLimit = starts[index + 1] ?? limit;
+      const peak = envelope[peakBetween(Math.min(segmentStart, segmentLimit), segmentLimit)];
+      let end = segmentLimit;
+      while (end > segmentStart && envelope[end] < peak * 0.2) end -= 1;
+      const durationSeconds = (end - segmentStart) * envSeconds;
+      if (durationSeconds < MIN_NOTE_SECONDS) return;
+      refined.push({ ...note, durationSeconds, startSeconds: segmentStart * envSeconds });
+    });
+  });
+
+  // One voice at a time: a note ends when the next one begins.
+  return refined
+    .sort((left, right) => left.startSeconds - right.startSeconds)
+    .map((note, index, all) => {
+      const following = all[index + 1];
+      return following
+        ? { ...note, durationSeconds: Math.min(note.durationSeconds, following.startSeconds - note.startSeconds) }
+        : note;
+    })
+    .filter((note) => note.durationSeconds >= MIN_NOTE_SECONDS / 2);
+};
+
+/**
+ * Nudge a coarse tempo estimate until the detected attacks sit closest to a
+ * 16th-note grid. Stays within 6% so it never jumps to half or double time.
+ */
+export const refineTempo = (coarseBpm: number, onsets: number[]): number => {
+  if (onsets.length < 4) return coarseBpm;
+  let best = coarseBpm;
+  let bestScore = -Infinity;
+  for (let bpm = Math.ceil(coarseBpm * 0.94); bpm <= Math.floor(coarseBpm * 1.06); bpm += 1) {
+    const step = 60 / bpm / 4;
+    const score = onsets.reduce((sum, onset) => sum + Math.cos((2 * Math.PI * (onset - onsets[0])) / step), 0)
+      / onsets.length
+      - Math.abs(bpm - coarseBpm) * 0.001;
+    if (score > bestScore) {
+      bestScore = score;
+      best = bpm;
+    }
+  }
+  return best;
+};
+
+// --- Placing notes on the grid --------------------------------------------
+
+const secondsPerStep = (bpm: number) => 60 / bpm / 4;
+
+/**
+ * Snap heard notes to the 16th-note grid of a tempo. Used for the first read,
+ * for tempo changes, for the preview and for the import, so all four agree.
+ */
+export const placeNotesOnGrid = (
+  notes: TranscriptionNote[],
+  fromBpm: number,
+  toBpm: number,
+  minNoteSteps = 1,
+): TranscriptionNote[] => {
+  const fromStep = secondsPerStep(fromBpm);
+  const toStep = secondsPerStep(toBpm);
+  const placed = notes
+    .map((note) => {
+      const startSeconds = note.startSeconds ?? note.startStep * fromStep;
+      const durationSeconds = note.durationSeconds ?? note.durationSteps * fromStep;
+      return {
+        ...note,
+        durationSteps: Math.max(minNoteSteps, Math.round(durationSeconds / toStep)),
+        startStep: Math.round(startSeconds / toStep),
+        // Keep the heard time even for hand-placed notes, so moving the tempo
+        // back and forth returns them to where they were.
+        durationSeconds,
+        startSeconds,
+      };
+    })
+    .sort((left, right) => left.startStep - right.startStep);
+
+  // Two attacks can round onto one step at a slow tempo. Keep the longer note.
+  const byStep = new Map<number, (typeof placed)[number]>();
+  for (const note of placed) {
+    const existing = byStep.get(note.startStep);
+    if (!existing || note.durationSeconds > existing.durationSeconds) byStep.set(note.startStep, note);
+  }
+  const unique = [...byStep.values()];
+  return unique.map((note, index) => {
+    const following = unique[index + 1];
+    return following
+      ? { ...note, durationSteps: Math.max(1, Math.min(note.durationSteps, following.startStep - note.startStep)) }
+      : note;
+  });
+};
+
+/** How a transcription joins a song whose tempo differs from the take. */
+export type TranscriptionTiming =
+  /** Sounds as fast as it was performed; notes snap to the song's grid. */
+  | 'recorded-speed'
+  /** Keeps its beats; the phrase speeds up or slows down with the song. */
+  | 'song-tempo';
+
+export const fitNotesToSong = (
+  result: Pick<TranscriptionResult, 'bpm' | 'notes'>,
+  songBpm: number,
+  timing: TranscriptionTiming,
+): TranscriptionNote[] => (
+  timing === 'song-tempo' || songBpm === result.bpm
+    ? result.notes
+    : placeNotesOnGrid(result.notes, result.bpm, songBpm)
+);
+
 // --- Core transcription ---------------------------------------------------
 
 /**
@@ -596,34 +797,28 @@ export const transcribeSamples = (
     voicedSeconds: Number((voiced.length * hopSeconds).toFixed(2)),
   };
 
-  const tempo = options.bpm
-    ? { bpm: options.bpm, confidence: 1 }
-    : estimateTempo(frames, hopSeconds);
-  const bpm = clamp(Math.round(tempo.bpm), 40, 220);
+  const rawNotes = refineNoteTiming(
+    segmentNotes(frames, hopSeconds),
+    measureEnvelope(conditioned),
+    workingRate,
+  ).slice(0, MAX_NOTES);
+  const leadInSeconds = rawNotes[0]?.startSeconds ?? 0;
 
-  const rawNotes = segmentNotes(frames, hopSeconds);
+  const bpm = clamp(Math.round(options.bpm ?? refineTempo(
+    estimateTempo(frames, hopSeconds).bpm,
+    rawNotes.map((note) => note.startSeconds),
+  )), 40, 220);
 
-  // Quantize to a 16th-note grid at the working tempo.
-  const stepSeconds = 60 / bpm / 4;
-  const minNoteSteps = Math.max(1, Math.round(options.minNoteSteps ?? 1));
-  const notes: TranscriptionNote[] = [];
-  for (const raw of rawNotes) {
-    const startStep = Math.round(raw.startSeconds / stepSeconds);
-    const durationSteps = Math.max(minNoteSteps, Math.round(raw.durationSeconds / stepSeconds));
-    if (raw.durationSeconds < stepSeconds * 0.6) {
-      continue; // too short to be a real note after quantizing
-    }
-    notes.push({
-      midi: raw.midi,
-      note: midiToNoteName(raw.midi),
-      startStep,
-      durationSteps,
-      velocity: Number(raw.velocity.toFixed(2)),
-    });
-    if (notes.length >= MAX_NOTES) {
-      break;
-    }
-  }
+  const heard: TranscriptionNote[] = rawNotes.map((raw) => ({
+    durationSeconds: Number(raw.durationSeconds.toFixed(3)),
+    durationSteps: 1,
+    midi: raw.midi,
+    note: midiToNoteName(raw.midi),
+    startSeconds: Number((raw.startSeconds - leadInSeconds).toFixed(3)),
+    startStep: 0,
+    velocity: Number(raw.velocity.toFixed(2)),
+  }));
+  const notes = placeNotesOnGrid(heard, bpm, bpm, Math.max(1, Math.round(options.minNoteSteps ?? 1)));
 
   const summary = notes.length === 0
     ? signalQuality === 'silent'
@@ -641,6 +836,7 @@ export const transcribeSamples = (
     durationSeconds,
     confidence,
     diagnostics,
+    leadInSeconds,
     polyphonic,
     summary,
   };
@@ -701,7 +897,7 @@ export const buildSessionFromTranscription = (
     }
     const patternIndex = Math.floor(absoluteStep / stepsPerPattern);
     const stepIndex = absoluteStep % stepsPerPattern;
-    const gate = clamp(note.durationSteps, 0.125, 8);
+    const gate = clamp(note.durationSteps, 0.125, NOTE_GATE_MAX);
     track.patterns[patternIndex][stepIndex].push(
       createStepEvent(note.note, { gate, velocity: note.velocity }),
     );
@@ -778,6 +974,7 @@ export const buildSessionFromTranscription = (
 export interface AppendTranscriptionOptions {
   laneName?: string;
   startPattern?: number;
+  timing?: TranscriptionTiming;
 }
 
 export interface AppendedTranscription {
@@ -803,13 +1000,14 @@ export const appendTranscriptionToSession = (
   }
 
   const { project } = currentSession;
+  const notes = fitNotesToSong(result, project.transport.bpm, options.timing ?? 'song-tempo');
   const stepsPerPattern = project.transport.stepsPerPattern;
   const startPattern = clamp(
     Math.round(options.startPattern ?? project.transport.currentPattern),
     0,
     project.transport.patternCount - 1,
   );
-  const phraseStepCount = result.notes.reduce(
+  const phraseStepCount = notes.reduce(
     (max, note) => Math.max(max, note.startStep + note.durationSteps),
     1,
   );
@@ -825,14 +1023,14 @@ export const appendTranscriptionToSession = (
     ...project.transport,
     patternCount,
   };
-  const track = createTrack(inferMelodyTrackType(result.notes), {
+  const track = createTrack(inferMelodyTrackType(notes), {
     name: options.laneName?.trim() || 'Transcribed melody',
     patternCount,
     stepsPerPattern,
   });
   const usedPatternIndices = new Set<number>();
 
-  for (const note of result.notes) {
+  for (const note of notes) {
     const absoluteStep = absoluteStartStep + note.startStep;
     const patternIndex = Math.floor(absoluteStep / stepsPerPattern);
     const stepIndex = absoluteStep % stepsPerPattern;
@@ -842,7 +1040,7 @@ export const appendTranscriptionToSession = (
     }
 
     pattern[stepIndex].push(createStepEvent(note.note, {
-      gate: clamp(note.durationSteps, 0.125, 8),
+      gate: clamp(note.durationSteps, 0.125, NOTE_GATE_MAX),
       velocity: note.velocity,
     }));
     usedPatternIndices.add(patternIndex);
@@ -872,7 +1070,7 @@ export const appendTranscriptionToSession = (
 
   return {
     addedPatternCount: patternCount - project.transport.patternCount,
-    placedNoteCount: result.notes.length,
+    placedNoteCount: notes.length,
     session: {
       project: nextProject,
       ui: {

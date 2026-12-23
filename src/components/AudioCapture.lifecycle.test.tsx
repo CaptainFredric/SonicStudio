@@ -8,6 +8,7 @@ import { AudioCapture } from './AudioCapture';
 
 const recorderSpies = vi.hoisted(() => ({
   cancel: vi.fn(),
+  onInterrupted: vi.fn(),
   onLiveUpdate: vi.fn(),
   setPitchThreshold: vi.fn(),
   start: vi.fn(async () => undefined),
@@ -15,15 +16,10 @@ const recorderSpies = vi.hoisted(() => ({
 
 vi.mock('../context/AudioContext', () => ({
   useAudio: () => ({
-    applyTrackVoicePreset: vi.fn(),
     capturePreferences: DEFAULT_STUDIO_PREFERENCES.capture,
-    createTrack: vi.fn(),
+    commitSession: vi.fn(),
     initAudio: vi.fn(async () => undefined),
     selectedTrackId: null,
-    setSelectedTrackId: vi.fn(),
-    setTrackParams: vi.fn(),
-    setTrackSource: vi.fn(),
-    stampChord: vi.fn(),
     tracks: [],
   }),
 }));
@@ -35,6 +31,7 @@ vi.mock('../services/audioRecording', async (importOriginal) => {
     AudioRecorder: class {
       cancel = recorderSpies.cancel;
       isSupported = () => true;
+      onInterrupted = recorderSpies.onInterrupted;
       onLiveUpdate = recorderSpies.onLiveUpdate;
       setPitchThreshold = recorderSpies.setPitchThreshold;
       start = recorderSpies.start;
@@ -92,5 +89,21 @@ describe('AudioCapture lifecycle', () => {
     finishStarting?.();
 
     await waitFor(() => expect(recorderSpies.cancel).toHaveBeenCalledOnce());
+  });
+
+  it('asks before closing over a recording in progress', async () => {
+    const onClose = vi.fn();
+    render(<AudioCapture open onClose={onClose} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Record' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy());
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Go back' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

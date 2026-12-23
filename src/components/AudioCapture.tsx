@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Download, Mic, MicOff, Play, SlidersHorizontal, Sparkles, Square, Trash2, X } from 'lucide-react';
+import { AudioWaveform, Check, ChevronDown, Download, Mic, Piano, Play, RotateCcw, SlidersHorizontal, Sparkles, Square, X } from 'lucide-react';
 
 import { engine } from '../audio/ToneEngine';
 import { useAudio } from '../context/AudioContext';
+import { KeepRecordingPrompt } from './capture/KeepRecordingPrompt';
+import { recordingFileName, SavedRecordings } from './capture/SavedRecordings';
 import { Knob } from './Knob';
 import {
   AudioRecorder,
@@ -22,23 +24,19 @@ import {
   subscribeRecordedNotePresets,
   type RecordedNotePreset,
 } from '../services/recordedNoteLibrary';
-import {
-  deleteVocalTake,
-  getVocalTakeBlob,
-  listVocalTakeSummaries,
-  saveVocalTake,
-  subscribeVocalTakeSummaries,
-  type VocalTakeSummary,
-} from '../services/vocalTakeLibrary';
+import { addRecordingLane, addSuggestedLane, applySuggestedVoice } from '../services/captureLanes';
+import { buildRecordedInstrument } from '../services/recordingInstrument';
+import { saveVocalTake } from '../services/vocalTakeLibrary';
 import { getPitchCoachFeedback } from '../services/pitchCoach';
-import { hasSeenUiReminder, markUiReminderSeen } from '../services/uiReminders';
 import { TrackIcon, getTrackPersonality } from '../utils/trackPersonality';
-import { convertRecordingBlobToWav } from '../utils/export';
+import { convertRecordingBlobToWav, downloadBlob } from '../utils/export';
+import { recordingExtension } from '../utils/recordingFormat';
 import {
   createTrack as createPreviewTrackModel,
   defaultNoteForTrack,
   getTrackVoicePresetDefinitions,
   type InstrumentType,
+  type Track,
 } from '../project/schema';
 import type { CaptureAnalysisProfile, CapturePreferences } from '../project/preferences';
 import { useDialogFocus } from '../hooks/useDialogFocus';
@@ -47,6 +45,13 @@ import { microphoneErrorMessage } from '../services/microphoneError';
 interface AudioCaptureProps {
   open: boolean;
   onClose: () => void;
+  onNotify?: (
+    tone: 'info' | 'success' | 'error',
+    title: string,
+    detail?: string,
+  ) => void;
+  /** Hand a recording to the transcriber. */
+  onTranscribe?: (blob: Blob, name: string) => void;
 }
 
 interface PendingRecordedNote {
@@ -96,29 +101,7 @@ const buildSuggestedRecordedNoteName = (note: string | null, suggestion: Capture
   return `${note} ${suggestion?.presetLabel ?? 'Captured note'}`.slice(0, 40);
 };
 
-const buildSuggestedVocalTakeName = (note: string | null) => (
-  note ? `Vocal ${note} take` : 'Vocal take'
-);
-
-const buildCaptureFileName = (name: string, extension: 'wav' | 'webm') => {
-  const stem = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || `capture-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-
-  return `${stem}.${extension}`;
-};
-
-const downloadBlobFile = (blob: Blob, fileName: string) => {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-};
+const DEFAULT_RECORDING_NAME = 'Recording';
 
 const CAPTURE_ANALYSIS_CONFIGS: Record<CaptureAnalysisProfile, {
   liveSuggestionClarity: [number, number];
@@ -185,24 +168,18 @@ const buildCapturePreviewTrack = (suggestion: CaptureSuggestion) => {
   });
 };
 
-const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) => {
+const AudioCaptureContent = ({ onClose, onNotify, onTranscribe }: Omit<AudioCaptureProps, 'open'>) => {
   const {
-    applyTrackVoicePreset,
     capturePreferences,
-    createTrack,
+    commitSession,
     initAudio,
     selectedTrackId,
-    setSelectedTrackId,
-    setTrackParams,
-    setTrackSource,
-    stampChord,
     tracks,
   } = useAudio();
   const captureDialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocus(true, captureDialogRef, { trap: true });
   const recorderRef = useRef<AudioRecorder | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const pendingCreateRef = useRef<{ note: string | null; previousTrackCount: number; suggestion: CaptureSuggestion } | null>(null);
   const stableCaptureRef = useRef<StableCaptureTracker | null>(null);
   const [state, setState] = useState<'idle' | 'requesting' | 'recording' | 'analyzing' | 'ready' | 'error'>('idle');
   const [result, setResult] = useState<RecordingResult | null>(null);
@@ -215,18 +192,19 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
   const [recordedNoteLibrary, setRecordedNoteLibrary] = useState<RecordedNotePreset[]>(() => loadRecordedNotePresets());
   const [sessionRecordedNotes, setSessionRecordedNotes] = useState<RecordedNotePreset[]>([]);
   const [suggestions, setSuggestions] = useState<CaptureSuggestion[]>([]);
-  const [vocalTakeLibrary, setVocalTakeLibrary] = useState<VocalTakeSummary[]>([]);
   const [vocalTakeNameDraft, setVocalTakeNameDraft] = useState('');
   const [vocalTakeMessage, setVocalTakeMessage] = useState<string | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [isSavingVocalTake, setIsSavingVocalTake] = useState(false);
   const [isExportingVocalTake, setIsExportingVocalTake] = useState(false);
-  const [activeVocalTakeId, setActiveVocalTakeId] = useState<string | null>(null);
-  const [useShortGuidanceCopy] = useState(() => hasSeenUiReminder('capture-copy'));
+  const [isTakeSaved, setIsTakeSaved] = useState(false);
+  const [isConfirmingClose, setIsConfirmingClose] = useState(false);
+  const [isBuildingInstrument, setIsBuildingInstrument] = useState(false);
   const [recordingStartedAt, setRecordingStartedAt] = useState<number | null>(null);
   const [recordingElapsedSeconds, setRecordingElapsedSeconds] = useState(0);
   const autoPreviewKeyRef = useRef<string | null>(null);
   const recordingRequestIdRef = useRef(0);
+  const stopRecordingRef = useRef<(() => Promise<RecordingResult | null>) | null>(null);
 
   const selectedTrack = tracks.find((track) => track.id === selectedTrackId) ?? null;
   const defaultPitchCoachTarget = selectedTrack ? defaultNoteForTrack(selectedTrack) : 'C4';
@@ -249,85 +227,27 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     targetNote: pitchCoachTarget,
   });
 
-  useEffect(() => {
-    if (!useShortGuidanceCopy) {
-      markUiReminderSeen('capture-copy');
-    }
+  useEffect(() => subscribeRecordedNotePresets(setRecordedNoteLibrary), []);
 
-    return subscribeRecordedNotePresets(setRecordedNoteLibrary);
-  }, [useShortGuidanceCopy]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const syncVocalTakes = async () => {
-      try {
-        const nextTakes = await listVocalTakeSummaries();
-        if (!cancelled) {
-          setVocalTakeLibrary(nextTakes);
-          setVocalTakeMessage((current) => (
-            current && current.startsWith('Vocal take storage is unavailable') ? null : current
-          ));
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setVocalTakeLibrary([]);
-          setVocalTakeMessage(
-            err instanceof Error
-              ? `Vocal take storage is unavailable here: ${err.message}`
-              : 'Vocal take storage is unavailable in this browser.',
-          );
-        }
-      }
-    };
-
-    void syncVocalTakes();
-    const unsubscribe = subscribeVocalTakeSummaries(() => {
-      void syncVocalTakes();
-    });
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, []);
-
-  const applySuggestionToTrack = useCallback((trackId: string, suggestion: CaptureSuggestion, note: string | null) => {
-    if (suggestion.presetId) {
-      applyTrackVoicePreset(trackId, suggestion.presetId);
-    }
-
-    setTrackSource(trackId, captureSuggestionControlsToTrackSource(suggestion.controls));
-    setTrackParams(trackId, captureSuggestionControlsToTrackParams(suggestion.controls));
-
-    if (note) {
-      stampChord(trackId, 0, [note], { gate: 1.5, velocity: 0.82 });
-    }
-    setSelectedTrackId(trackId);
-  }, [applyTrackVoicePreset, setSelectedTrackId, setTrackParams, setTrackSource, stampChord]);
-
-  useEffect(() => {
-    const pending = pendingCreateRef.current;
-    if (!pending || tracks.length <= pending.previousTrackCount || !selectedTrackId) {
-      return;
-    }
-
-    const nextTrack = tracks.find((track) => track.id === selectedTrackId);
-    if (!nextTrack || nextTrack.type !== pending.suggestion.trackType) {
-      return;
-    }
-
-    applySuggestionToTrack(nextTrack.id, pending.suggestion, pending.note);
-    pendingCreateRef.current = null;
-    onClose();
-  }, [applySuggestionToTrack, onClose, selectedTrackId, tracks]);
+  // A finished recording that is not in the library yet would be lost by
+  // closing, so ask first. So would one that is still being made.
+  const isSilent = Boolean(result && !result.analysisFailed && !(result.rmsDb > -60));
+  const hasUnsavedRecording = state === 'recording'
+    || (state === 'ready' && result !== null && !isTakeSaved && !isSilent);
+  const requestClose = useCallback(() => {
+    if (hasUnsavedRecording) setIsConfirmingClose(true);
+    else onClose();
+  }, [hasUnsavedRecording, onClose]);
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key !== 'Escape') return;
+      if (isConfirmingClose) setIsConfirmingClose(false);
+      else requestClose();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onClose]);
+  }, [isConfirmingClose, requestClose]);
 
   useEffect(() => {
     return () => {
@@ -431,6 +351,8 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     setCaptureNameDraft('');
     setVocalTakeNameDraft('');
     setVocalTakeMessage(null);
+    setIsTakeSaved(false);
+    setIsConfirmingClose(false);
     setCaptureNotice(null);
     setSessionRecordedNotes((current) => (
       capturePreferences.keepShelfBetweenTakes ? current : []
@@ -452,6 +374,11 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
         noteCandidates: [...frame.noteCandidates],
         suggestions: frame.suggestions.map(cloneCaptureSuggestion),
       });
+    });
+    recorder.onInterrupted(() => {
+      if (recordingRequestId !== recordingRequestIdRef.current) return;
+      setCaptureNotice('The microphone disconnected. Everything up to that point was kept.');
+      void stopRecordingRef.current?.();
     });
     if (!recorder.isSupported()) {
       setError('Recording is not available in this browser. Try Chrome, Firefox, or Safari on macOS.');
@@ -476,36 +403,40 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     }
   }, [capturePreferences.analysisProfile, capturePreferences.keepShelfBetweenTakes, previewUrl]);
 
-  const stopRecording = useCallback(async () => {
+  const stopRecording = useCallback(async (): Promise<RecordingResult | null> => {
     const recorder = recorderRef.current;
-    if (!recorder) return;
+    if (!recorder) return null;
+    recorderRef.current = null;
     const recordingRequestId = recordingRequestIdRef.current;
     setState('analyzing');
     setRecordingStartedAt(null);
     try {
       const next = await recorder.stop();
       if (recordingRequestId !== recordingRequestIdRef.current) {
-        return;
+        return null;
       }
       const url = URL.createObjectURL(next.blob);
       setPreviewUrl(url);
       setResult(next);
       setSuggestions(next.suggestions.map(cloneCaptureSuggestion));
       setActiveNoteIndex(0);
-      setVocalTakeNameDraft(buildSuggestedVocalTakeName(next.detectedNote));
+      setVocalTakeNameDraft(DEFAULT_RECORDING_NAME);
       setVocalTakeMessage(null);
+      setCaptureNameDraft('');
       setLiveFrame(null);
       setState('ready');
+      return next;
     } catch (err) {
-      if (recordingRequestId !== recordingRequestIdRef.current) {
-        return;
+      if (recordingRequestId === recordingRequestIdRef.current) {
+        setError(err instanceof Error ? err.message : 'Recording failed.');
+        setState('error');
       }
-      setError(err instanceof Error ? err.message : 'Recording failed.');
-      setState('error');
-    } finally {
-      recorderRef.current = null;
+      return null;
     }
   }, []);
+  useEffect(() => {
+    stopRecordingRef.current = stopRecording;
+  }, [stopRecording]);
 
   const cancel = useCallback(() => {
     recordingRequestIdRef.current += 1;
@@ -602,26 +533,17 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     setCaptureNotice(`${nextPreset.name} saved to captured notes.`);
   }, [activeNoteCandidate, captureNameDraft, liveFrame, pendingRecordedNote, result, selectedDetectedNote]);
 
-  const createSuggestedTrack = useCallback((suggestion: CaptureSuggestion) => {
-    pendingCreateRef.current = {
-      note: selectedDetectedNote,
-      previousTrackCount: tracks.length,
-      suggestion,
-    };
-    createTrack(suggestion.trackType);
-  }, [createTrack, selectedDetectedNote, tracks.length]);
+  const createSuggestedTrack = (suggestion: CaptureSuggestion) => {
+    commitSession((session) => addSuggestedLane(session, suggestion, selectedDetectedNote));
+    onNotify?.('success', `New ${suggestion.trackType} lane`, 'It plays a synth voice like your sound.');
+    void keepThenClose();
+  };
 
-  const applyToMatchingTrack = useCallback((suggestion: CaptureSuggestion) => {
-    const match = selectedTrack?.type === suggestion.trackType
-      ? selectedTrack
-      : tracks.find((track) => track.type === suggestion.trackType);
-    if (!match) {
-      return;
-    }
-
-    applySuggestionToTrack(match.id, suggestion, selectedDetectedNote);
-    onClose();
-  }, [applySuggestionToTrack, onClose, selectedDetectedNote, selectedTrack, tracks]);
+  const applyToTrack = (suggestion: CaptureSuggestion, track: Track) => {
+    commitSession((session) => applySuggestedVoice(session, track.id, suggestion));
+    onNotify?.('success', `${track.name} has a new voice`, 'Its notes were not changed.');
+    void keepThenClose();
+  };
 
   const auditionSuggestion = useCallback(async (suggestion: CaptureSuggestion) => {
     await initAudio();
@@ -657,83 +579,84 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     void auditionSuggestion(topSuggestion);
   }, [auditionSuggestion, capturePreferences.autoPreviewMatch, previewUrl, selectedDetectedNote, state, suggestions]);
 
-  const downloadRecording = useCallback(() => {
+  const takeName = vocalTakeNameDraft.trim()
+    || DEFAULT_RECORDING_NAME;
+
+  const exportRecordingAsWav = async () => {
     if (!result) return;
-    setVocalTakeMessage(null);
-    downloadBlobFile(result.blob, buildCaptureFileName(vocalTakeNameDraft || buildSuggestedVocalTakeName(result.detectedNote), 'webm'));
-  }, [result, vocalTakeNameDraft]);
-
-  const exportRecordingAsWav = useCallback(async () => {
-    if (!result) {
-      return;
-    }
-
     setVocalTakeMessage(null);
     setIsExportingVocalTake(true);
     try {
-      const wavBlob = await convertRecordingBlobToWav(result.blob);
-      downloadBlobFile(wavBlob, buildCaptureFileName(vocalTakeNameDraft || buildSuggestedVocalTakeName(result.detectedNote), 'wav'));
+      downloadBlob(await convertRecordingBlobToWav(result.blob), recordingFileName(takeName, 'audio/wav'));
     } catch (err) {
-      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not export this take as WAV.');
+      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not export this recording as WAV.');
     } finally {
       setIsExportingVocalTake(false);
     }
-  }, [result, vocalTakeNameDraft]);
+  };
 
-  const saveCurrentVocalTake = useCallback(async () => {
-    if (!result) {
-      return;
-    }
-
+  const keepRecording = async (recording: RecordingResult | null = result): Promise<boolean> => {
+    if (!recording) return false;
+    if (isTakeSaved) return true;
     setVocalTakeMessage(null);
     setIsSavingVocalTake(true);
     try {
-      const wavBlob = await convertRecordingBlobToWav(result.blob);
-      const savedTake = await saveVocalTake({
-        blob: wavBlob,
-        clarity: result.clarity,
-        durationSeconds: result.durationSeconds,
-        name: vocalTakeNameDraft || buildSuggestedVocalTakeName(result.detectedNote),
-        note: selectedDetectedNote,
+      // If the browser cannot convert its own recording, keep it as recorded.
+      const blob = await convertRecordingBlobToWav(recording.blob).catch(() => recording.blob);
+      await saveVocalTake({
+        blob,
+        clarity: recording.clarity,
+        durationSeconds: recording.durationSeconds,
+        name: vocalTakeNameDraft.trim() || DEFAULT_RECORDING_NAME,
+        note: selectedDetectedNote ?? recording.detectedNote,
       });
-      setVocalTakeLibrary((current) => [savedTake, ...current.filter((entry) => entry.id !== savedTake.id)]);
-      setVocalTakeMessage(`${savedTake.name} saved locally as a WAV take.`);
+      setIsTakeSaved(true);
+      return true;
     } catch (err) {
-      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not save this vocal take.');
+      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not save this recording. Download it to be safe.');
+      return false;
     } finally {
       setIsSavingVocalTake(false);
     }
-  }, [result, selectedDetectedNote, vocalTakeNameDraft]);
+  };
 
-  const downloadSavedVocalTake = useCallback(async (take: VocalTakeSummary) => {
-    setVocalTakeMessage(null);
-    setActiveVocalTakeId(take.id);
-    try {
-      const blob = await getVocalTakeBlob(take.id);
-      if (!blob) {
-        throw new Error('That saved vocal take is no longer available.');
-      }
-      downloadBlobFile(blob, buildCaptureFileName(take.name, 'wav'));
-    } catch (err) {
-      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not download that vocal take.');
-    } finally {
-      setActiveVocalTakeId(null);
+  // Using a recording keeps the original. If it cannot be stored, stay open
+  // with the recording still here rather than closing over the only copy.
+  const keepThenClose = async (next?: () => void) => {
+    if (await keepRecording()) {
+      onClose();
+      next?.();
     }
-  }, []);
+  };
 
-  const removeSavedVocalTake = useCallback(async (takeId: string) => {
+  const playAsInstrument = async (blob: Blob, name: string) => {
     setVocalTakeMessage(null);
-    setActiveVocalTakeId(takeId);
+    setIsBuildingInstrument(true);
     try {
-      await deleteVocalTake(takeId);
-      setVocalTakeLibrary((current) => current.filter((entry) => entry.id !== takeId));
-      setVocalTakeMessage('Saved vocal take removed from this device.');
+      const instrument = await buildRecordedInstrument(blob);
+      commitSession((session) => addRecordingLane(session, instrument, name));
+      onNotify?.(
+        'success',
+        `${name} is now an instrument`,
+        [
+          instrument.rootNote ? `Tuned from ${instrument.rootNote}.` : 'No clear pitch was heard, so every note plays it unchanged.',
+          instrument.shortened ? 'The lane uses the first 6 seconds.' : '',
+        ].filter(Boolean).join(' '),
+      );
+      return true;
     } catch (err) {
-      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not remove that vocal take.');
+      setVocalTakeMessage(err instanceof Error ? err.message : 'Could not turn that recording into an instrument.');
+      return false;
     } finally {
-      setActiveVocalTakeId(null);
+      setIsBuildingInstrument(false);
     }
-  }, []);
+  };
+
+  const keepAndClose = async () => {
+    const recording = state === 'recording' ? await stopRecording() : result;
+    if (await keepRecording(recording)) onClose();
+    else setIsConfirmingClose(false);
+  };
 
   const liveSuggestions = getStagedLiveSuggestions(liveFrame, capturePreferences);
   const visibleSuggestions = suggestions.slice(0, capturePreferences.liveSuggestionCount);
@@ -750,17 +673,17 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
     ? describeCaptureHint(result.durationSeconds, result.transientDensity, result.clarity)
     : null;
   const recentRecordedLibrary = recordedNoteLibrary.slice(0, 4);
-  const recentVocalTakes = vocalTakeLibrary.slice(0, 4);
+  const isBusy = isSavingVocalTake || isBuildingInstrument;
   const recordingRemainingSeconds = Math.max(0, CAPTURE_MAX_DURATION_SECONDS - recordingElapsedSeconds);
   const recordingProgress = Math.min(1, recordingElapsedSeconds / CAPTURE_MAX_DURATION_SECONDS);
-  const isQuickTakeResult = Boolean(result && result.durationSeconds <= 0.9);
-  const shouldShowRetryHint = Boolean(result && result.clarity < 0.42);
+  const shouldShowRetryHint = Boolean(result && !isSilent && !result.analysisFailed && result.clarity < 0.42);
 
   return (
     <div
       aria-modal="true"
       className="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(4,7,11,0.72)] p-4 backdrop-blur-sm"
-      onClick={onClose}
+      aria-label="Record a sound"
+      onClick={requestClose}
       role="dialog"
     >
       <div
@@ -773,27 +696,21 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
             <div>
               <div className="flex items-center gap-2 text-[var(--accent)]">
                 <Mic className="h-4 w-4" />
-                <span className="section-label text-[var(--accent)]">Sound capture</span>
+                <span className="section-label text-[var(--accent)]">Record a sound</span>
               </div>
-              <h2 className="mt-1.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                Turn one sound into a note, voice, and playable lane
-              </h2>
-              <p className="mt-1 max-w-[76ch] text-[12px] leading-5 text-[var(--text-secondary)]">
-                {useShortGuidanceCopy
-                  ? 'Record one sound, review the pitch and lane matches, then use the best result. Captures stay on this device.'
-                  : 'Sing, play, tap, or hold a sound near the microphone. SonicStudio follows its pitch, brightness, and attack, then offers editable lane matches and a reusable local note or WAV take. Nothing leaves this device.'}
+              <p className="mt-1.5 max-w-[68ch] text-[13px] leading-5 text-[var(--text-secondary)]">
+                Up to {CAPTURE_MAX_DURATION_SECONDS} seconds, kept on this device. For a longer melody, use Transcribe.
               </p>
             </div>
             <button
               aria-label="Close audio capture"
               className="ghost-icon-button flex h-9 w-9 shrink-0 items-center justify-center"
-              onClick={onClose}
+              onClick={requestClose}
               type="button"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
-          <CaptureProgress state={state} />
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
@@ -803,13 +720,11 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
               <div>
                 <div className="section-label">Record</div>
                 <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                  {state === 'idle' && 'Tap record, make one clear sound, then stop whenever it feels right. Quick one-shots are valid here and still produce useful matches.'}
-                  {state === 'recording' && `Listening now. Hold a steady tone for the clearest match, or make one clean transient if you are capturing a hit. You can stop any time, or auto-stop in ${Math.ceil(recordingRemainingSeconds)}s.`}
-                  {state === 'analyzing' && 'Analyzing...'}
-                  {state === 'requesting' && 'Allow microphone access in your browser to begin.'}
-                  {state === 'ready' && (isQuickTakeResult
-                    ? 'Nice quick capture. That is enough to match a lane, and you can always do one longer pass after if you want a tighter note lock.'
-                    : 'Got it. Check the preview, save the vocal take if you want the raw idea later, then store the note or apply a lane below.')}
+                  {state === 'idle' && 'One note, one hit, or a short phrase.'}
+                  {state === 'recording' && `Recording. Stops by itself in ${Math.ceil(recordingRemainingSeconds)}s.`}
+                  {state === 'analyzing' && 'Reading the pitch and tone…'}
+                  {state === 'requesting' && 'Allow the microphone in your browser to begin.'}
+                  {state === 'ready' && (isSilent ? 'No sound was picked up. Check which microphone is selected, then record again.' : 'Recorded.')}
                   {state === 'error' && (error ?? 'Something went wrong.')}
                 </p>
               </div>
@@ -844,14 +759,19 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
                     {state === 'requesting' ? 'Waiting for microphone…' : 'Analyzing...'}
                   </button>
                 ) : null}
+                {state === 'requesting' ? (
+                  <button className="control-chip px-4 py-2 text-[11px] font-semibold" onClick={cancel} type="button">
+                    Cancel
+                  </button>
+                ) : null}
                 {state === 'ready' ? (
                   <button
                     className="control-chip flex items-center gap-2 px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
                     onClick={cancel}
                     type="button"
                   >
-                    <MicOff className="h-3.5 w-3.5" />
-                    Try again
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {hasUnsavedRecording ? 'Discard and record again' : 'Record again'}
                   </button>
                 ) : null}
               </div>
@@ -877,7 +797,7 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
 
             {state === 'ready' && shouldShowRetryHint ? (
               <div className="mt-3 rounded-[2px] border border-[rgba(245,158,11,0.3)] bg-[rgba(245,158,11,0.08)] px-3 py-3 text-[11px] leading-5 text-[var(--text-secondary)]">
-                Quick heads-up: this take was a little unstable, but your match can still work. If you want tighter note lock, run one more short pass with a cleaner attack.
+                The pitch wavered, so the note below may be off. A steadier, closer take reads better.
               </div>
             ) : null}
 
@@ -1041,7 +961,91 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
             )}
           </section>
 
-          {result && previewUrl && (
+          {result && previewUrl && !isSilent && (
+            <section aria-label="Your recording" className="surface-panel-strong p-4">
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="grid min-w-[200px] flex-1 gap-1.5">
+                  <span className="section-label">Your recording</span>
+                  <input
+                    aria-label="Recording name"
+                    className="control-field h-10 px-3 text-sm"
+                    disabled={isTakeSaved}
+                    maxLength={60}
+                    onChange={(event) => setVocalTakeNameDraft(event.target.value)}
+                    placeholder={DEFAULT_RECORDING_NAME}
+                    value={vocalTakeNameDraft}
+                  />
+                </label>
+                <audio ref={audioElRef} className="h-10 min-w-[240px] flex-[2]" controls src={previewUrl} />
+              </div>
+              {result.analysisFailed ? (
+                <p className="mt-3 text-[12px] leading-5 text-[var(--text-secondary)]">
+                  The recording is fine, but its pitch could not be read. You can still play it, keep it, or download it.
+                </p>
+              ) : null}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  className="control-chip flex min-h-10 items-center gap-2 px-4 py-2 text-[12px] font-semibold"
+                  data-active="true"
+                  disabled={isBusy}
+                  onClick={() => {
+                    void playAsInstrument(result.blob, takeName).then((done) => (done ? keepThenClose() : undefined));
+                  }}
+                  title="Adds a lane that plays this recording at any pitch"
+                  type="button"
+                >
+                  <Piano className="h-4 w-4" />
+                  {isBuildingInstrument ? 'Preparing…' : 'Play it as an instrument'}
+                </button>
+                {onTranscribe ? (
+                  <button
+                    className="control-chip flex min-h-10 items-center gap-2 px-4 py-2 text-[12px] font-semibold"
+                    disabled={isBusy}
+                    onClick={() => void keepThenClose(() => onTranscribe(result.blob, takeName))}
+                    title="Turns the melody you recorded into editable notes"
+                    type="button"
+                  >
+                    <AudioWaveform className="h-4 w-4" />
+                    Write down its melody
+                  </button>
+                ) : null}
+                <button
+                  className="control-chip flex min-h-10 items-center gap-2 px-4 py-2 text-[12px] font-semibold"
+                  disabled={isBusy || isTakeSaved}
+                  onClick={() => void keepRecording()}
+                  type="button"
+                >
+                  <Check className="h-4 w-4" />
+                  {isTakeSaved ? 'Kept' : isSavingVocalTake ? 'Saving…' : 'Keep for later'}
+                </button>
+                <button
+                  className="control-chip flex min-h-10 items-center gap-2 px-3 py-2 text-[12px]"
+                  onClick={() => downloadBlob(result.blob, recordingFileName(takeName, result.blob.type))}
+                  type="button"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download .{recordingExtension(result.blob.type)}
+                </button>
+                <button
+                  className="control-chip flex min-h-10 items-center gap-2 px-3 py-2 text-[12px]"
+                  disabled={isExportingVocalTake}
+                  onClick={() => void exportRecordingAsWav()}
+                  type="button"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {isExportingVocalTake ? 'Converting…' : 'Download .wav'}
+                </button>
+              </div>
+            </section>
+          )}
+
+          {vocalTakeMessage ? (
+            <p className="rounded-[2px] border border-[var(--warning)] px-3 py-2 text-[12px] leading-5 text-[var(--text-primary)]" role="alert">
+              {vocalTakeMessage}
+            </p>
+          ) : null}
+
+          {result && previewUrl && !isSilent && !result.analysisFailed && (
             <section className="surface-panel-strong p-4">
               <div className="grid gap-4 xl:grid-cols-[340px_minmax(0,1fr)]">
                 <div className="grid gap-4">
@@ -1062,77 +1066,17 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
                       </div>
                     )}
                     <div className="mt-3">
+                      <details>
+                        <summary className="cursor-pointer text-[12px] text-[var(--text-secondary)]">Check it against a target note</summary>
+                        <div className="mt-2">
                       <PitchCoachCard
                         feedback={pitchCoachFeedback}
                         helperText="Use the same target to compare your take after recording."
                         onTargetChange={setPitchCoachTarget}
                         targetNote={pitchCoachTarget}
                       />
-                    </div>
-                  </div>
-
-                  <div className="border-t border-[var(--border-soft)] pt-4">
-                    <div className="section-label">Playback + vocal take</div>
-                    <audio
-                      ref={audioElRef}
-                      className="mt-2 w-full"
-                      controls
-                      src={previewUrl}
-                    />
-                    <label className="mt-3 grid gap-2">
-                      <span className="section-label">Take name</span>
-                      <input
-                        className="control-field h-10 px-3 text-sm"
-                        onChange={(event) => setVocalTakeNameDraft(event.target.value)}
-                        placeholder={buildSuggestedVocalTakeName(selectedDetectedNote ?? result.detectedNote)}
-                        value={vocalTakeNameDraft}
-                      />
-                    </label>
-                    {vocalTakeMessage && (
-                      <div className="mt-3 rounded-[2px] border border-[rgba(114,217,255,0.18)] bg-[rgba(114,217,255,0.06)] px-3 py-3 text-[11px] leading-5 text-[var(--text-secondary)]">
-                        {vocalTakeMessage}
-                      </div>
-                    )}
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <button
-                        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-                        onClick={downloadRecording}
-                        type="button"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Download .webm
-                      </button>
-                      <button
-                        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-                        disabled={isExportingVocalTake}
-                        onClick={() => {
-                          void exportRecordingAsWav();
-                        }}
-                        type="button"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        {isExportingVocalTake ? 'Exporting WAV...' : 'Download .wav'}
-                      </button>
-                      <button
-                        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-                        data-active="true"
-                        disabled={isSavingVocalTake}
-                        onClick={() => {
-                          void saveCurrentVocalTake();
-                        }}
-                        type="button"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        {isSavingVocalTake ? 'Saving take...' : 'Save vocal take'}
-                      </button>
-                      <button
-                        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-                        onClick={cancel}
-                        type="button"
-                      >
-                        <MicOff className="h-3.5 w-3.5" />
-                        Record again
-                      </button>
+                        </div>
+                      </details>
                     </div>
                   </div>
 
@@ -1201,10 +1145,10 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
                 <div className="min-w-0 border-t border-[var(--border-soft)] pt-4 xl:border-t-0 xl:border-l xl:pl-4 xl:pt-0">
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                    <span className="section-label">Lane matches</span>
+                    <h3 className="section-label">Synth voices like it</h3>
                   </div>
                   <p className="mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">
-                    Best guess first, then any nearby alternatives your live-match limit allows. You can tweak each one before creating a lane or applying it to an existing one.
+                    These imitate your sound with a synth. They do not contain your recording.
                   </p>
 
                   {saveableDetectedNote && (
@@ -1234,18 +1178,16 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
 
                   <div className="mt-4 grid gap-3">
                     {visibleSuggestions.map((suggestion, index) => {
-                      const existingTrack = selectedTrack?.type === suggestion.trackType
-                        ? selectedTrack
-                        : tracks.find((track) => track.type === suggestion.trackType) ?? null;
+                      const matchingTracks = tracks.filter((track) => track.type === suggestion.trackType);
                       const rankLabel = index === 0 ? 'Best match' : index === 1 ? 'Also try' : 'Another option';
 
                       return (
                         <div key={`${suggestion.trackType}-${index}`}>
                           <SuggestionCard
                             activeNote={selectedDetectedNote}
-                            existingTrackName={existingTrack?.name ?? null}
-                            isSelectedTrackFamily={selectedTrack?.type === suggestion.trackType}
-                            onApplyToExisting={existingTrack ? () => applyToMatchingTrack(suggestion) : undefined}
+                            matchingTracks={matchingTracks}
+                            onApplyToTrack={(track) => applyToTrack(suggestion, track)}
+                            selectedTrackId={selectedTrackId}
                             onAudition={() => void auditionSuggestion(suggestion)}
                             onCreateTrack={() => createSuggestedTrack(suggestion)}
                             onSaveNote={saveableDetectedNote ? () => saveSuggestedRecordedNote(suggestion) : undefined}
@@ -1274,19 +1216,32 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
             </section>
           )}
 
+          {state !== 'recording' ? (
+            <div className="surface-panel-strong p-4">
+              <SavedRecordings
+                disabled={isBusy || state === 'requesting' || state === 'analyzing'}
+                onPlayAsInstrument={async (blob, name) => {
+                  if (await playAsInstrument(blob, name)) requestClose();
+                }}
+                onTranscribe={(blob, name) => void (hasUnsavedRecording
+                  ? keepThenClose(() => onTranscribe?.(blob, name))
+                  : (onClose(), onTranscribe?.(blob, name)))}
+              />
+            </div>
+          ) : null}
+
           <details className="group rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.018)]">
             <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 px-4 py-3">
               <div>
-                <div className="section-label">Capture archive</div>
-                <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">Reusable notes and WAV sketches stored on this device</div>
+                <div className="section-label">Saved notes</div>
+                <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">Single pitches you captured, also listed in the piano roll</div>
               </div>
-              <div className="flex items-center gap-3 font-mono text-[9px] uppercase tracking-[0.13em] text-[var(--text-secondary)]">
-                <span>{recordedNoteLibrary.length} notes</span>
-                <span>{vocalTakeLibrary.length} vocals</span>
+              <div className="flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                <span>{recordedNoteLibrary.length}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-[var(--accent)] transition-transform group-open:rotate-180" />
               </div>
             </summary>
-            <div className="grid gap-3 border-t border-[var(--border-soft)] p-4 lg:grid-cols-2">
+            <div className="border-t border-[var(--border-soft)] p-4">
               <section className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(6,9,13,0.28)] p-3">
                 <div className="flex items-center justify-between gap-3">
                   <div className="section-label">Recent notes</div>
@@ -1307,69 +1262,28 @@ const AudioCaptureContent = ({ onClose }: Pick<AudioCaptureProps, 'onClose'>) =>
                   <div className="mt-3 text-[11px] leading-5 text-[var(--text-secondary)]">No saved notes yet. A captured note appears here after you save any lane match.</div>
                 )}
               </section>
-
-              <section className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(6,9,13,0.28)] p-3">
-                <div className="section-label">Recent vocal takes</div>
-                {vocalTakeMessage ? (
-                  <div className="mt-3 rounded-[2px] border border-[rgba(114,217,255,0.18)] bg-[rgba(114,217,255,0.06)] px-3 py-2 text-[10px] leading-4 text-[var(--text-secondary)]">{vocalTakeMessage}</div>
-                ) : null}
-                {recentVocalTakes.length > 0 ? (
-                  <div className="mt-3 grid gap-2">
-                    {recentVocalTakes.map((take) => (
-                      <div key={take.id}>
-                        <SavedVocalTakeCard
-                          isBusy={activeVocalTakeId === take.id}
-                          onDelete={() => { void removeSavedVocalTake(take.id); }}
-                          onDownload={() => { void downloadSavedVocalTake(take); }}
-                          take={take}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="mt-3 text-[11px] leading-5 text-[var(--text-secondary)]">No saved vocal takes yet. Save the WAV from a finished capture to keep the raw idea.</div>
-                )}
-              </section>
             </div>
           </details>
 
-          <p className="text-[11px] leading-5 text-[var(--text-tertiary)]">
-            {useShortGuidanceCopy
-              ? 'Matching compares pitch, brightness, and attack to suggest nearby notes and lanes. Everything stays on your device.'
-              : 'How matching works: we compare pitch across a few analysis windows, read the brightness and attack shape, then use that combined profile to suggest nearby notes and lanes. It is still an estimate, but it is far better than a single nearest-note guess. Everything stays on your device.'}
-          </p>
         </div>
       </div>
+      {isConfirmingClose ? (
+        <KeepRecordingPrompt
+          isSaving={isSavingVocalTake || state === 'analyzing'}
+          onDiscard={onClose}
+          onKeep={() => void keepAndClose()}
+          onStay={() => setIsConfirmingClose(false)}
+        />
+      ) : null}
       </div>
     </div>
   );
 };
 
-export const AudioCapture = ({ open, onClose }: AudioCaptureProps) => (
-  open ? <AudioCaptureContent onClose={onClose} /> : null
+export const AudioCapture = ({ open, ...props }: AudioCaptureProps) => (
+  open ? <AudioCaptureContent {...props} /> : null
 );
 
-const CaptureProgress = ({ state }: { state: 'idle' | 'requesting' | 'recording' | 'analyzing' | 'ready' | 'error' }) => {
-  const activeIndex = state === 'recording' || state === 'requesting' || state === 'idle' || state === 'error'
-    ? 0
-    : state === 'analyzing'
-      ? 1
-      : 2;
-  return (
-    <div className="mt-4 grid grid-cols-3 overflow-hidden rounded-[3px] border border-[var(--border-soft)]">
-      {['Listen', 'Analyze', 'Review + use'].map((label, index) => (
-        <div
-          className="flex items-center gap-2 border-r border-[var(--border-soft)] px-3 py-2 last:border-r-0"
-          key={label}
-          style={{ background: index === activeIndex ? 'rgba(114,217,255,0.08)' : 'rgba(255,255,255,0.015)' }}
-        >
-          <span className="font-mono text-[9px] text-[var(--accent)]">0{index + 1}</span>
-          <span className="truncate text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--text-secondary)]">{label}</span>
-        </div>
-      ))}
-    </div>
-  );
-};
 
 const Detail = ({ label, value }: { label: string; value: string }) => (
   <div className="flex items-center justify-between gap-3">
@@ -1612,86 +1526,6 @@ const SavedRecordedNoteCard = ({ savedNote }: { savedNote: RecordedNotePreset })
   </div>
 );
 
-const SavedVocalTakeCard = ({
-  isBusy,
-  onDelete,
-  onDownload,
-  take,
-}: {
-  isBusy: boolean;
-  onDelete: () => void;
-  onDownload: () => void;
-  take: VocalTakeSummary;
-}) => (
-  <div className="rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.02)] px-3 py-3">
-    <div className="flex items-start justify-between gap-3">
-      <div className="min-w-0">
-        <div className="text-[12px] font-medium text-[var(--text-primary)]">{take.name}</div>
-        <div className="mt-1 text-[11px] leading-5 text-[var(--text-secondary)]">
-          {formatCaptureDuration(take.durationSeconds)} · {formatStorageSize(take.sizeBytes)} · {Math.round(take.clarity * 100)}% clarity{take.note ? ` · ${take.note}` : ''}
-        </div>
-        <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
-          {formatSavedCaptureTime(take.updatedAt)}
-        </div>
-      </div>
-      {take.note && (
-        <span className="rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.03)] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-secondary)]">
-          {take.note}
-        </span>
-      )}
-    </div>
-    <div className="mt-3 flex flex-wrap gap-2">
-      <button
-        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-        disabled={isBusy}
-        onClick={onDownload}
-        type="button"
-      >
-        <Download className="h-3.5 w-3.5" />
-        {isBusy ? 'Working...' : 'Download'}
-      </button>
-      <button
-        className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-        disabled={isBusy}
-        onClick={onDelete}
-        type="button"
-      >
-        <Trash2 className="h-3.5 w-3.5" />
-        Remove
-      </button>
-    </div>
-  </div>
-);
-
-const formatCaptureDuration = (durationSeconds: number) => {
-  const minutes = Math.floor(durationSeconds / 60);
-  const seconds = Math.max(0, Math.round(durationSeconds % 60));
-
-  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-};
-
-const formatStorageSize = (sizeBytes: number) => {
-  if (sizeBytes >= 1024 * 1024) {
-    return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  return `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
-};
-
-const formatSavedCaptureTime = (timestamp: string) => {
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) {
-    return 'Saved locally';
-  }
-
-  return date.toLocaleString([], {
-    hour: 'numeric',
-    minute: '2-digit',
-    month: 'short',
-    day: 'numeric',
-  });
-};
-
 export const isStableCaptureFrame = (frame: LiveCaptureFrame, analysisProfile: CaptureAnalysisProfile = 'balanced') => {
   const candidate = frame.noteCandidates[0] ?? null;
   const profile = CAPTURE_ANALYSIS_CONFIGS[analysisProfile];
@@ -1765,27 +1599,31 @@ const buildPendingRecordedNote = (frame: LiveCaptureFrame): PendingRecordedNote 
 
 const SuggestionCard = ({
   activeNote,
-  existingTrackName,
-  isSelectedTrackFamily,
-  onApplyToExisting,
+  matchingTracks,
+  onApplyToTrack,
   onAudition,
   onCreateTrack,
   onSaveNote,
   onUpdateControls,
   rankLabel,
+  selectedTrackId,
   suggestion,
 }: {
   activeNote: string | null;
-  existingTrackName: string | null;
-  isSelectedTrackFamily: boolean;
-  onApplyToExisting?: () => void;
+  matchingTracks: Track[];
+  onApplyToTrack: (track: Track) => void;
   onAudition?: () => void;
   onCreateTrack: () => void;
   onSaveNote?: () => void;
   onUpdateControls: (updates: Partial<CaptureSuggestion['controls']>) => void;
   rankLabel: string;
+  selectedTrackId: string | null;
   suggestion: CaptureSuggestion;
-}) => (
+}) => {
+  const [targetId, setTargetId] = useState(selectedTrackId);
+  const target = matchingTracks.find((track) => track.id === targetId) ?? matchingTracks[0] ?? null;
+
+  return (
   <section className="rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.02)] px-4 py-4">
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0">
@@ -1982,7 +1820,7 @@ const SuggestionCard = ({
           type="button"
         >
           <Play className="h-3.5 w-3.5" />
-          Play match
+          Hear it
         </button>
       )}
       <button
@@ -1992,17 +1830,29 @@ const SuggestionCard = ({
         type="button"
       >
         <Check className="h-3.5 w-3.5" />
-        Create {suggestion.trackType} lane
+        Add as a new {suggestion.trackType} lane
       </button>
-      {onApplyToExisting && (
-        <button
-          className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-          onClick={onApplyToExisting}
-          type="button"
-        >
-          {isSelectedTrackFamily ? 'Tune selected lane' : `Use ${existingTrackName}`}
-        </button>
-      )}
+      {target ? (
+        <span className="flex flex-wrap items-center gap-1.5">
+          <button
+            className="control-chip px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
+            onClick={() => onApplyToTrack(target)}
+            type="button"
+          >
+            Change voice of {matchingTracks.length === 1 ? target.name : ''}
+          </button>
+          {matchingTracks.length > 1 ? (
+            <select
+              aria-label="Lane to change"
+              className="control-field h-9 px-2 text-[12px]"
+              onChange={(event) => setTargetId(event.target.value)}
+              value={target.id}
+            >
+              {matchingTracks.map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}
+            </select>
+          ) : null}
+        </span>
+      ) : null}
       {onSaveNote && (
         <button
           className="control-chip flex items-center gap-1.5 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
@@ -2016,7 +1866,9 @@ const SuggestionCard = ({
     </div>
 
     <div className="mt-3 text-[11px] leading-5 text-[var(--text-tertiary)]">
-      {activeNote ? `Step 1 will be filled with ${activeNote} so you can hear the match right away.` : 'No steady note was found, so the lane will only get the tuned voice settings.'}
+      {activeNote ? `A new lane starts with ${activeNote} on step 1.` : 'No steady note was found, so a new lane starts on its usual note.'}
+      {target ? ' Changing a voice leaves that lane’s notes alone.' : ''}
     </div>
   </section>
-);
+  );
+};

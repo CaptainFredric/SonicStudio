@@ -17,10 +17,11 @@ import { KeyTag } from './components/KeyTag';
 import { MidiRecordTag } from './components/MidiRecordTag';
 import { TransportElapsedTag } from './components/TransportElapsedTag';
 import { TransportPositionTag } from './components/TransportPositionTag';
+import type { TranscriberSource } from './components/SongTranscriber';
 import { ToastStack, type ToastItem } from './components/ToastStack';
 import { resolveStudioRoute, type StudioRouteState } from './app/routeController';
-import { APP_VIEW_ORDER, type AppView, type SessionTemplateId } from './project/schema';
-import { markOnboardingCompleted, markOnboardingSkipped, shouldAutoOpenOnboarding } from './services/onboardingState';
+import { APP_VIEW_ORDER, hasAnyNotes, type AppView, type SessionTemplateId } from './project/schema';
+import { markOnboardingCompleted, markOnboardingSkipped } from './services/onboardingState';
 import { useMediaQuery } from './utils/useMediaQuery';
 import { readString, writeString } from './utils/safeStorage';
 import { lazyWithRetry } from './utils/lazyWithRetry';
@@ -207,7 +208,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
     >
       <div className="flex flex-col items-center gap-2">
         {item.icon}
-        <span className="font-mono text-[9px] uppercase tracking-[0.18em]">
+        <span className="font-mono text-[9px] uppercase tracking-[0.08em]">
           {item.label === 'Mixer' ? 'Mix' : item.label}
         </span>
       </div>
@@ -228,7 +229,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
         >
           <div className="flex flex-col items-center justify-center gap-1 md:gap-2">
             {withSuperFill(<Sparkles size={20} className="text-[var(--accent)]" />, 'studio-icon-fill-spark-core')}
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Library</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Library</span>
           </div>
         </button>
         <button
@@ -236,7 +237,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
           data-tour-target="record"
           data-ui-sound="record"
           onClick={onOpenRecord}
-          title="Record a vocal, sound, or note and match it to a lane"
+          title="Record a sound with your microphone, then play it, write it down, or keep it"
           type="button"
         >
           <div className="flex flex-col items-center justify-center gap-1 md:gap-2">
@@ -249,19 +250,19 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
                 <line className="studio-mic-outline" x1="7.4" x2="12.6" y1="16.8" y2="16.8" />
               </svg>
             </span>
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Capture</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Capture</span>
           </div>
         </button>
         <button
           className="studio-nav-button w-full"
           data-ui-sound="action"
           onClick={onOpenTranscribe}
-          title="Transcribe a recording or song into editable notes"
+          title="Turn a sung or played melody into notes"
           type="button"
         >
           <div className="flex flex-col items-center justify-center gap-1 md:gap-2">
             {withSuperFill(<AudioWaveform size={20} className="text-[var(--accent)]" />, 'studio-icon-fill-spark-core')}
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Transcribe</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Transcribe</span>
           </div>
         </button>
         <button
@@ -278,7 +279,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
               <Settings size={20} />
               <span className="studio-icon-fill studio-icon-fill-gear-core" />
             </span>
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Settings</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Settings</span>
           </div>
         </button>
       </div>
@@ -302,7 +303,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
         >
           <div className="flex flex-col items-center justify-center gap-1 md:gap-2">
             {withSuperFill(<Share2 size={20} className="text-[var(--accent)]" />, 'studio-icon-fill-share-core')}
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Share</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Share</span>
           </div>
         </button>
         <a
@@ -316,7 +317,7 @@ const SideNav = ({ isShowcasePreviewActive, onOpenLaunchpad, onOpenShare, onOpen
         >
           <div className="flex flex-col items-center justify-center gap-1 md:gap-2">
             {withSuperFill(<Coffee size={20} className="text-[var(--accent)]" />, 'studio-icon-fill-support-core')}
-            <span className="font-mono text-[9px] uppercase tracking-[0.18em]">Support</span>
+            <span className="font-mono text-[9px] uppercase tracking-[0.08em]">Support</span>
           </div>
         </a>
       </div>
@@ -383,7 +384,9 @@ const CompactTransportBar = () => {
     setTransportMode,
     songLengthInBeats,
     stepsPerPattern,
+    tracks,
   } = useAudio();
+  const hasNotes = hasAnyNotes(tracks);
   const playbackStep = usePlaybackStep();
   const [transportSeekStep, setTransportSeekStep] = useState<number | null>(null);
   const isMobile = useMediaQuery('(max-width: 767px)');
@@ -472,7 +475,7 @@ const CompactTransportBar = () => {
       <TransportElapsedTag className="compact-live-elapsed-tag" />
       <KeyTag className="compact-key-tag" />
       <MidiRecordTag className="compact-midi-record-tag" />
-      {isFirstImpression && !isPlaying && (
+      {isFirstImpression && !isPlaying && hasNotes && (
         <span
           aria-live="polite"
           className="compact-first-play-hint rounded-full border border-[rgba(114,217,255,0.32)] bg-[rgba(114,217,255,0.08)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.16em] text-[var(--accent-strong)]"
@@ -536,16 +539,17 @@ const CompactTransportBar = () => {
           Stop
         </button>
         <button
-          aria-label={isRecording ? 'Stop recording' : 'Record'}
+          aria-label={isRecording ? 'Stop and save the mix recording' : 'Record mix'}
           className="control-chip compact-transport-btn"
           data-active={isRecording ? 'true' : 'false'}
           data-record="true"
           data-ui-sound="record"
           onClick={() => void handleToggleRecording()}
+          title={isRecording ? 'Stop and download the recording' : 'Plays the project and records what you hear to an audio file. For the microphone, use Capture.'}
           type="button"
         >
           <Circle className="h-4 w-4 fill-current" />
-          {isRecording ? 'Rec' : 'Record'}
+          {isRecording ? 'Save' : 'Record mix'}
         </button>
       </div>
       <div className="compact-transport-position" role="group" aria-label="Playback position">
@@ -651,11 +655,14 @@ const CompactTransportBar = () => {
         data-active={superSonicMode ? 'true' : 'false'}
         data-super="true"
         onClick={handleToggleSupersonic}
-        title="SuperSonic mode keeps the common edits one tap away"
+        title="Adds quick edit buttons for the selected lane and switches to the bright theme. Your music stays the same."
         type="button"
       >
         <Zap className="h-3.5 w-3.5" />
-        <span className="compact-super-label">{superSonicMode ? 'SuperSonic on' : 'SuperSonic'}</span>
+        <span className="compact-super-label">
+          {superSonicMode ? 'SuperSonic on' : 'SuperSonic'}
+          <span className="compact-super-purpose">Quick edits</span>
+        </span>
       </button>
     </div>
   );
@@ -702,7 +709,6 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
     importMidiSession,
     importSession,
     initAudio,
-    isInitialized,
     isPlaying,
     isSettingsOpen,
     latestNotice,
@@ -726,6 +732,7 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
   const [isShareOpen, setShareOpen] = useState(false);
   const [isRecordOpen, setRecordOpen] = useState(false);
   const [isTranscribeOpen, setTranscribeOpen] = useState(false);
+  const [transcribeSource, setTranscribeSource] = useState<TranscriberSource | null>(null);
   const [isQuickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const isShowcasePreviewActive = isGuideOpen && guideMode === 'showcase';
   useDialogFocus(isLaunchpadOpen, launchpadRef, { trap: true });
@@ -734,7 +741,6 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
   const focusedNotesEditor = notesPanelOpen && activeView === 'SEQUENCER' && !editingMode;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const autoGuidePendingRef = useRef(!routeState.showGuide && shouldAutoOpenOnboarding());
   const toastIdRef = useRef(0);
   const toastTimersRef = useRef<Record<number, number>>({});
 
@@ -747,13 +753,14 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  const pushToast = useCallback((tone: ToastTone, title: string, detail?: string) => {
+  const pushToast = useCallback((tone: ToastTone, title: string, detail?: string, action?: ToastItem['action']) => {
     toastIdRef.current += 1;
     const id = toastIdRef.current;
-    setToasts((current) => [...current.slice(-2), { detail, id, title, tone }]);
+    setToasts((current) => [...current.slice(-2), { action, detail, id, title, tone }]);
     toastTimersRef.current[id] = window.setTimeout(() => {
       dismissToast(id);
-    }, 3600);
+    // A notice that offers a way back stays long enough to be read and used.
+    }, action ? 12_000 : 3600);
   }, [dismissToast]);
 
   useEffect(() => () => {
@@ -764,7 +771,7 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
     if (!latestNotice) {
       return;
     }
-    pushToast(latestNotice.tone, latestNotice.title, latestNotice.detail);
+    pushToast(latestNotice.tone, latestNotice.title, latestNotice.detail, latestNotice.action);
   }, [latestNotice, pushToast]);
 
   useEffect(() => {
@@ -831,17 +838,8 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
     loadSessionTemplate(templateId);
     setActiveView('SEQUENCER');
     setLaunchpadOpen(false);
-    // The guide auto-opens at most once. Picking another template later
-    // should not keep reopening it.
-    const willAutoOpenGuide = autoGuidePendingRef.current;
-    autoGuidePendingRef.current = false;
-    if (willAutoOpenGuide) {
-      // Record that the guide has been shown so a reload mid-tour does not
-      // surface it again. Completing it later upgrades the status.
-      markOnboardingSkipped();
-    }
-    setGuideMode('tour');
-    setGuideOpen(willAutoOpenGuide);
+    // The tour is one click away in the Library. It never opens uninvited.
+    setGuideOpen(false);
     void initAudio();
   };
 
@@ -872,6 +870,11 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
   const openTranscribe = useCallback(() => {
     setGuideOpen(false);
     setLaunchpadOpen(false);
+    setTranscribeSource(null);
+    setTranscribeOpen(true);
+  }, []);
+  const transcribeRecording = useCallback((blob: Blob, name: string) => {
+    setTranscribeSource({ blob, name });
     setTranscribeOpen(true);
   }, []);
 
@@ -913,12 +916,7 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
       const ok = await importMidiSession(file);
       if (ok) {
         setLaunchpadOpen(false);
-        const willAutoOpenGuide = autoGuidePendingRef.current;
-        autoGuidePendingRef.current = false;
-        if (willAutoOpenGuide) {
-          markOnboardingSkipped();
-        }
-        setGuideOpen(willAutoOpenGuide);
+        setGuideOpen(false);
       }
     }
     event.target.value = '';
@@ -938,12 +936,10 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
             isPlaying={isPlaying}
             mode={guideMode}
             onComplete={() => {
-              autoGuidePendingRef.current = false;
               markOnboardingCompleted();
               setGuideOpen(false);
             }}
             onSkip={() => {
-              autoGuidePendingRef.current = false;
               markOnboardingSkipped();
               setGuideOpen(false);
             }}
@@ -960,12 +956,12 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
       )}
       {isRecordOpen && (
         <Suspense fallback={null}>
-          <AudioCapture open onClose={() => setRecordOpen(false)} />
+          <AudioCapture open onClose={() => setRecordOpen(false)} onNotify={pushToast} onTranscribe={transcribeRecording} />
         </Suspense>
       )}
       {isTranscribeOpen && (
         <Suspense fallback={null}>
-          <SongTranscriber open onClose={() => setTranscribeOpen(false)} onNotify={pushToast} />
+          <SongTranscriber open onClose={() => setTranscribeOpen(false)} onNotify={pushToast} source={transcribeSource} />
         </Suspense>
       )}
       <QuickCaptureBar open={isQuickCaptureOpen} onClose={() => setQuickCaptureOpen(false)} onNotify={pushToast} />
@@ -981,7 +977,6 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
         <div ref={launchpadRef} className="fixed inset-0 z-[60] overflow-auto bg-[var(--bg-app)] p-3">
           <Suspense fallback={null}>
             <Launchpad
-              isInitialized={isInitialized}
               isOpen={isLaunchpadOpen}
               onClose={() => setLaunchpadOpen(false)}
               onImportMidi={handleImportMidi}
@@ -989,7 +984,6 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
               onSelectTemplate={handleSelectTemplate}
               onStartGuide={handleStartGuide}
               onTranscribeSong={openTranscribe}
-              onWakeAudio={() => void initAudio()}
             />
           </Suspense>
         </div>
@@ -1074,7 +1068,6 @@ const StudioShell = ({ routeState }: { routeState: StudioRouteState }) => {
                 <ViewRouter
                   isShowcasePreviewActive={isShowcasePreviewActive}
                   onEnterStudio={() => {
-                    autoGuidePendingRef.current = false;
                     markOnboardingCompleted();
                     setGuideOpen(false);
                   }}

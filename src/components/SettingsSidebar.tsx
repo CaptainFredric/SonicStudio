@@ -21,7 +21,7 @@ const TAB_DEFINITIONS: Array<{ id: StudioTab; label: string; icon: ReactNode; de
   },
   {
     id: 'SCORESHEETS',
-    label: 'Scoresheets',
+    label: 'Sessions',
     icon: <BookOpen className="h-3.5 w-3.5" />,
     description: 'Save many named snapshots of the current session and switch between them.',
   },

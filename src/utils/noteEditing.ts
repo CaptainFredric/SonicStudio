@@ -1,15 +1,22 @@
 export const NOTE_GATE_MIN = 0.125;
-export const NOTE_GATE_MAX = 8;
+/** Longest note, in 16th steps: four bars. Held pads and drones need more than
+ *  the half note this used to stop at. */
+export const NOTE_GATE_MAX = 64;
+/** Where length sliders end, so ordinary lengths stay easy to dial in. */
+export const NOTE_GATE_SLIDER_MAX = 16;
 export const NOTE_GATE_FINE_STEP = 0.01;
 export const NOTE_GATE_MEDIUM_STEP = 0.05;
 export const NOTE_GATE_COARSE_STEP = 0.25;
 export const NOTE_GATE_JUMP_STEP = 1;
 export const NOTE_GATE_GRID_STEP = 0.125;
-export const NOTE_GATE_PRESETS = [0.25, 0.5, 1, 2, 4, 8] as const;
+export const NOTE_GATE_PRESETS = [0.25, 0.5, 1, 2, 4, 8, 16] as const;
 
 export const clampNoteGate = (value: number) => (
   Math.max(NOTE_GATE_MIN, Math.min(NOTE_GATE_MAX, value))
 );
+
+/** A slider must still show a note that is longer than its normal range. */
+export const noteGateSliderMax = (gate: number) => Math.max(NOTE_GATE_SLIDER_MAX, Math.ceil(gate));
 
 export const snapNoteGate = (value: number, step: number) => (
   clampNoteGate(Math.round(value / step) * step)

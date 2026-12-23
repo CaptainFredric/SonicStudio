@@ -3,6 +3,11 @@ import { FolderUp, X } from 'lucide-react';
 
 import { MAX_CUSTOM_SAMPLE_BYTES } from '../../../audio/sampleLibrary';
 import type { Track, TrackSource } from '../../../project/schema';
+import { detectSampleRootNote } from '../../../services/recordingInstrument';
+
+const ROOT_NOTES = [1, 2, 3, 4, 5, 6].flatMap((octave) => (
+  ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'].map((name) => `${name}${octave}`)
+));
 
 interface DeviceRackCustomSamplePanelProps {
   fileInputRef: RefObject<HTMLInputElement | null>;
@@ -41,7 +46,11 @@ export const DeviceRackCustomSamplePanel = ({
           className="control-chip flex items-center gap-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--danger)]"
           data-ui-sound="danger"
           onClick={() => {
-            onSetTrackSource({ customSampleDataUrl: undefined, customSampleName: undefined });
+            onSetTrackSource({
+              customSampleDataUrl: undefined,
+              customSampleName: undefined,
+              customSampleRootNote: undefined,
+            });
             onSetSampleStatus('Reverted to built-in preset');
           }}
           type="button"
@@ -51,6 +60,20 @@ export const DeviceRackCustomSamplePanel = ({
         </button>
       ) : null}
     </div>
+    {track.source.customSampleName && track.source.samplePlayback !== 'oneshot' ? (
+      <label className="mt-3 flex items-center justify-between gap-3 text-[11px] text-[var(--text-secondary)]">
+        Pitch of the sample
+        <select
+          className="control-field h-9 px-2 text-[12px]"
+          onChange={(event) => onSetTrackSource({ customSampleRootNote: event.target.value || undefined })}
+          title="The note this sample was recorded at. Other notes are tuned from it."
+          value={track.source.customSampleRootNote ?? ''}
+        >
+          <option value="">Not set</option>
+          {ROOT_NOTES.map((note) => <option key={note} value={note}>{note}</option>)}
+        </select>
+      </label>
+    ) : null}
     {sampleStatus ? (
       <div className="mt-3 text-[11px] leading-5 text-[var(--text-secondary)]">{sampleStatus}</div>
     ) : null}
@@ -78,12 +101,17 @@ export const DeviceRackCustomSamplePanel = ({
             return;
           }
 
-          startTransition(() => {
-            onSetTrackSource({
-              customSampleDataUrl: result,
-              customSampleName: file.name,
+          void detectSampleRootNote(file).catch(() => null).then((rootNote) => {
+            startTransition(() => {
+              onSetTrackSource({
+                customSampleDataUrl: result,
+                customSampleName: file.name,
+                customSampleRootNote: rootNote ?? undefined,
+              });
+              onSetSampleStatus(rootNote
+                ? `Loaded ${file.name}, tuned from ${rootNote}`
+                : `Loaded ${file.name}. No clear pitch was found.`);
             });
-            onSetSampleStatus(`Loaded ${file.name}`);
           });
         };
         reader.onerror = () => {
