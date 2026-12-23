@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ChangeEvent } from 'react';
 import { microphoneErrorMessage } from '../services/microphoneError';
 import {
   AlertTriangle,
   AudioWaveform,
   Check,
   Clock3,
+  Download,
   FileAudio,
   ListPlus,
   Loader,
@@ -29,29 +30,46 @@ import type {
 } from '../audio/songTranscription.worker';
 import { useAudio } from '../context/AudioContext';
 import { useDialogFocus } from '../hooks/useDialogFocus';
+import { KeepRecordingPrompt } from './capture/KeepRecordingPrompt';
+import { recordingFileName, SavedRecordings } from './capture/SavedRecordings';
 import { MAX_PATTERN_COUNT } from '../project/schema';
 import { captureNoteStringFromTranscription } from '../services/noteStringLibrary';
 import {
   appendTranscriptionToSession,
   buildSessionFromTranscription,
+  fitNotesToSong,
   frequencyToMidi,
   inferMelodyTrackType,
   midiToNoteName,
   mixToMono,
+  placeNotesOnGrid,
   transcribeSamples,
   type TranscriptionNote,
   type TranscriptionOptions,
   type TranscriptionResult,
+  type TranscriptionTiming,
 } from '../services/songTranscription';
 import { detectPitchYin } from '../utils/pitchDetection';
+import { saveVocalTake } from '../services/vocalTakeLibrary';
+import { downloadBlob } from '../utils/export';
+import { NOTE_GATE_MAX } from '../utils/noteEditing';
+import { chooseRecorderMimeType, recordingExtension } from '../utils/recordingFormat';
 import { extractPeaks } from '../utils/waveformPeaks';
 
 type NoticeTone = 'info' | 'success' | 'error';
+
+/** A recording handed over from somewhere else in the studio. */
+export interface TranscriberSource {
+  blob: Blob;
+  name: string;
+}
 
 interface SongTranscriberProps {
   open: boolean;
   onClose: () => void;
   onNotify?: (tone: NoticeTone, title: string, detail?: string) => void;
+  /** Already kept on this device, so it is transcribed straight away. */
+  source?: TranscriberSource | null;
 }
 
 type TranscriberStatus = 'idle' | 'requesting' | 'recording' | 'decoding' | 'analyzing' | 'ready' | 'error';
@@ -72,35 +90,24 @@ const formatDuration = (seconds: number) => {
 
 const sourceName = (label: string) => label.replace(/\.[a-z0-9]+$/i, '').trim() || 'Transcribed take';
 
-const analysisKey = (bpm: string, sensitivity: number, minNoteSteps: number) => {
-  const parsedBpm = Number(bpm);
-  const tempo = Number.isFinite(parsedBpm) && parsedBpm >= 40 && parsedBpm <= 220
-    ? Math.round(parsedBpm)
-    : 'auto';
-  return `${tempo}:${sensitivity.toFixed(2)}:${minNoteSteps}`;
+const analysisKey = (sensitivity: number, minNoteSteps: number) => (
+  `${sensitivity.toFixed(2)}:${minNoteSteps}`
+);
+
+const parseTempo = (text: string): number | null => {
+  const bpm = Math.round(Number(text));
+  return Number.isFinite(bpm) && bpm >= 40 && bpm <= 220 ? bpm : null;
 };
 
-const buildAnalysisOptions = (
-  bpm: string,
-  sensitivity: number,
-  minNoteSteps: number,
-): TranscriptionOptions => {
-  const parsedBpm = Number(bpm);
-  return {
-    bpm: Number.isFinite(parsedBpm) && parsedBpm >= 40 && parsedBpm <= 220 ? parsedBpm : undefined,
-    minNoteSteps,
-    sensitivity,
-  };
-};
-
-const chooseRecorderMimeType = () => {
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/mp4;codecs=mp4a.40.2',
-    'audio/webm',
-    'audio/mp4',
-  ];
-  return candidates.find((candidate) => MediaRecorder.isTypeSupported?.(candidate)) ?? '';
+/**
+ * A note moved by hand sits where it was put. Dropping the heard time makes the
+ * grid position the one that counts when the tempo changes later.
+ */
+const asPlacedByHand = (note: TranscriptionNote): TranscriptionNote => {
+  const placed = { ...note };
+  delete placed.startSeconds;
+  delete placed.durationSeconds;
+  return placed;
 };
 
 const transposeNote = (note: TranscriptionNote, semitones: number): TranscriptionNote => {
@@ -108,9 +115,11 @@ const transposeNote = (note: TranscriptionNote, semitones: number): Transcriptio
   return { ...note, midi, note: midiToNoteName(midi) };
 };
 
-export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProps) => {
+export const SongTranscriber = ({ open, onClose, onNotify, source = null }: SongTranscriberProps) => {
   const {
     auditionInstrumentNote,
+    auditionPhrase,
+    commitSession,
     currentSession,
     loadTranscribedSession,
   } = useAudio();
@@ -126,7 +135,16 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [laneName, setLaneName] = useState('Transcribed melody');
   const [errorMessage, setErrorMessage] = useState('');
-  const [bpmOverride, setBpmOverride] = useState('');
+  const [tempoDraft, setTempoDraft] = useState('');
+  const [heardTempo, setHeardTempo] = useState<number | null>(null);
+  const [timing, setTiming] = useState<TranscriptionTiming>('recorded-speed');
+  // The audio being worked on. `kept` is false only for a fresh recording that
+  // exists nowhere else yet.
+  const [sourceAudio, setSourceAudio] = useState<{ blob: Blob; kept: boolean } | null>(null);
+  const [isKeeping, setIsKeeping] = useState(false);
+  const [sourceMessage, setSourceMessage] = useState<string | null>(null);
+  // What to do once the question about unsaved work is answered.
+  const [pendingLeave, setPendingLeave] = useState<{ next: () => void } | null>(null);
   const [appliedAnalysisKey, setAppliedAnalysisKey] = useState('');
   const [recordingElapsed, setRecordingElapsed] = useState(0);
   const [inputLevel, setInputLevel] = useState(0);
@@ -156,11 +174,16 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const requestIdRef = useRef(0);
   const pendingWorkerRef = useRef<PendingWorker | null>(null);
-  const phrasePreviewTimeoutsRef = useRef<number[]>([]);
+  const previewTokenRef = useRef(0);
+  const stopPreviewNotesRef = useRef<(() => void) | null>(null);
+  const previewEndTimerRef = useRef<number | null>(null);
 
   const stopPhrasePreview = useCallback(() => {
-    phrasePreviewTimeoutsRef.current.forEach((timeoutId) => window.clearTimeout(timeoutId));
-    phrasePreviewTimeoutsRef.current = [];
+    previewTokenRef.current += 1;
+    stopPreviewNotesRef.current?.();
+    stopPreviewNotesRef.current = null;
+    if (previewEndTimerRef.current !== null) window.clearTimeout(previewEndTimerRef.current);
+    previewEndTimerRef.current = null;
     setPreviewingPhrase(false);
   }, []);
 
@@ -229,7 +252,12 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     setSourceLabel('');
     setLaneName('Transcribed melody');
     setErrorMessage('');
-    setBpmOverride('');
+    setTempoDraft('');
+    setHeardTempo(null);
+    setTiming('recorded-speed');
+    setSourceAudio(null);
+    setSourceMessage(null);
+    setPendingLeave(null);
     setAppliedAnalysisKey('');
     setRecordingElapsed(0);
     setInputPeak(0);
@@ -244,6 +272,13 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     resetState();
     onClose();
   }, [onClose, resetState]);
+
+  const hasUnkeptRecording = status === 'recording' || (sourceAudio !== null && !sourceAudio.kept);
+  const hasUnusedEdits = editHistory.length > 0 && !shelfSaved && Boolean(result?.notes.length);
+  const leaveWith = useCallback((next: () => void) => {
+    if (hasUnkeptRecording || hasUnusedEdits) setPendingLeave({ next });
+    else next();
+  }, [hasUnkeptRecording, hasUnusedEdits]);
 
   useEffect(() => {
     if (open) return undefined;
@@ -271,11 +306,13 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
   useEffect(() => {
     if (!open) return undefined;
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') handleClose();
+      if (event.key !== 'Escape') return;
+      if (pendingLeave) setPendingLeave(null);
+      else leaveWith(handleClose);
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [handleClose, open]);
+  }, [handleClose, leaveWith, open, pendingLeave]);
 
   useEffect(() => {
     if (status !== 'recording') return undefined;
@@ -293,6 +330,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
   const runTranscription = useCallback(async (
     buffer: AudioBuffer,
     options: TranscriptionOptions,
+    previous: TranscriptionResult | null = null,
   ) => {
     cancelAnalysis();
     const requestId = requestIdRef.current;
@@ -338,27 +376,32 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
       if (requestId !== requestIdRef.current) return;
       stopPhrasePreview();
       setResult(transcription);
-      setEditHistory([]);
+      // Reading the audio again replaces the notes, hand edits included, so it
+      // goes into the edit history like any other change.
+      setEditHistory((current) => (previous ? [...current, previous].slice(-MAX_EDIT_HISTORY) : []));
       setRedoHistory([]);
       setSelectedNoteIndex(transcription.notes.length > 0 ? 0 : null);
-      setBpmOverride(String(transcription.bpm));
-      setAppliedAnalysisKey(analysisKey(
-        String(transcription.bpm),
-        options.sensitivity ?? 0.5,
-        options.minNoteSteps ?? 1,
-      ));
+      setTempoDraft(String(transcription.bpm));
+      if (!previous) setHeardTempo(transcription.bpm);
+      setAppliedAnalysisKey(analysisKey(options.sensitivity ?? 0.5, options.minNoteSteps ?? 1));
       setStatus('ready');
     } catch (error) {
       if (requestId !== requestIdRef.current) return;
-      setErrorMessage(error instanceof Error ? error.message : 'Transcription failed.');
+      const message = error instanceof Error ? error.message : 'Transcription failed.';
+      if (previous) {
+        setSourceMessage(`${message} Your notes are unchanged.`);
+        setStatus('ready');
+        return;
+      }
+      setErrorMessage(message);
       setStatus('error');
     }
   }, [cancelAnalysis, stopPhrasePreview]);
 
   const ingestAudio = useCallback(async (
-    data: ArrayBuffer,
+    blob: Blob,
     label: string,
-    previewUrl: string,
+    kept: boolean,
     requestedInputId?: number,
   ) => {
     const inputRequestId = requestedInputId ?? inputRequestIdRef.current + 1;
@@ -374,15 +417,19 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     setRedoHistory([]);
     setSelectedNoteIndex(null);
     setShelfSaved(false);
-    replaceSourceUrl(previewUrl);
+    setSourceMessage(null);
+    setSourceAudio({ blob, kept });
+    decodedBufferRef.current = null;
+    replaceSourceUrl(URL.createObjectURL(blob));
     try {
+      const data = await blob.arrayBuffer();
       const AudioContextClass = window.AudioContext
         ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioContextClass) throw new Error('This browser cannot decode audio.');
       const context = new AudioContextClass();
       let buffer: AudioBuffer;
       try {
-        buffer = await context.decodeAudioData(data.slice(0));
+        buffer = await context.decodeAudioData(data);
       } finally {
         void context.close();
       }
@@ -423,15 +470,23 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
       return;
     }
     try {
-      const data = await file.arrayBuffer();
-      if (inputRequestId !== inputRequestIdRef.current) return;
-      await ingestAudio(data, file.name, URL.createObjectURL(file), inputRequestId);
+      await ingestAudio(file, file.name, true, inputRequestId);
     } catch (error) {
       if (inputRequestId !== inputRequestIdRef.current) return;
       setErrorMessage(error instanceof Error ? error.message : 'Could not open that file.');
       setStatus('error');
     }
   }, [ingestAudio]);
+
+  // Runs once per recording handed over. The dialog is keyed to its source.
+  const receiveSource = useEffectEvent((next: TranscriberSource) => {
+    void ingestAudio(next.blob, next.name, true);
+  });
+  useEffect(() => {
+    if (!open || !source) return undefined;
+    const timer = window.setTimeout(() => receiveSource(source), 0);
+    return () => window.clearTimeout(timer);
+  }, [open, source]);
 
   const startMeter = useCallback((stream: MediaStream) => {
     const AudioContextClass = window.AudioContext
@@ -508,6 +563,11 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
         return;
       }
       streamRef.current = stream;
+      // Fires only when the device goes away. The recorder then stops by itself
+      // and hands over what it has.
+      stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+        onNotify?.('info', 'Microphone disconnected', 'Everything recorded up to that point was kept.');
+      });
       recordedChunksRef.current = [];
       const mimeType = chooseRecorderMimeType();
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
@@ -526,12 +586,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
           setStatus('error');
           return;
         }
-        try {
-          await ingestAudio(blob.arrayBuffer ? await blob.arrayBuffer() : new ArrayBuffer(0), 'Recorded take', URL.createObjectURL(blob));
-        } catch (error) {
-          setErrorMessage(error instanceof Error ? error.message : 'Could not read the recorded take.');
-          setStatus('error');
-        }
+        await ingestAudio(blob, 'Recording', false);
       };
       recorder.start(250);
       recordingStartedAtRef.current = Date.now();
@@ -542,6 +597,8 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
       setLivePitch(null);
       setPitchedSeconds(0);
       setResult(null);
+      setSourceAudio(null);
+      setSourceMessage(null);
       setEditHistory([]);
       setRedoHistory([]);
       setSelectedNoteIndex(null);
@@ -555,7 +612,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
       setErrorMessage(microphoneErrorMessage(error));
       setStatus('error');
     }
-  }, [cancelAnalysis, cancelRecording, ingestAudio, startMeter, stopPhrasePreview, stopStream]);
+  }, [cancelAnalysis, cancelRecording, ingestAudio, onNotify, startMeter, stopPhrasePreview, stopStream]);
 
   const stopRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
@@ -565,20 +622,54 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     recorder.stop();
   }, []);
 
-  const applyAnalysis = useCallback(() => {
+  // Keep the tempo already chosen; only a first reading works one out.
+  const analyzeAgain = (nextSensitivity: number, nextMinNoteSteps: number) => {
     const buffer = decodedBufferRef.current;
     if (!buffer) return;
-    void runTranscription(buffer, buildAnalysisOptions(bpmOverride, sensitivity, minNoteSteps));
-  }, [bpmOverride, minNoteSteps, runTranscription, sensitivity]);
+    void runTranscription(buffer, {
+      bpm: result?.notes.length ? result.bpm : undefined,
+      minNoteSteps: nextMinNoteSteps,
+      sensitivity: nextSensitivity,
+    }, result?.notes.length ? result : null);
+  };
 
-  const rescueQuietTake = useCallback(() => {
-    const buffer = decodedBufferRef.current;
-    if (!buffer) return;
+  const rescueQuietTake = () => {
     const rescueSensitivity = Math.max(0.85, sensitivity);
     setSensitivity(rescueSensitivity);
     setMinNoteSteps(1);
-    void runTranscription(buffer, buildAnalysisOptions(bpmOverride, rescueSensitivity, 1));
-  }, [bpmOverride, runTranscription, sensitivity]);
+    analyzeAgain(rescueSensitivity, 1);
+  };
+
+  const cancelCurrentAnalysis = () => {
+    if (!result) {
+      leaveWith(resetState);
+      return;
+    }
+    cancelAnalysis();
+    setStatus('ready');
+  };
+
+  const keepSource = async (): Promise<boolean> => {
+    if (!sourceAudio || sourceAudio.kept) return true;
+    setIsKeeping(true);
+    setSourceMessage(null);
+    try {
+      await saveVocalTake({
+        blob: sourceAudio.blob,
+        clarity: result?.confidence ?? 0,
+        durationSeconds: result?.durationSeconds ?? recordingElapsed,
+        name: sourceName(sourceLabel),
+        note: null,
+      });
+      setSourceAudio({ ...sourceAudio, kept: true });
+      return true;
+    } catch (error) {
+      setSourceMessage(`${error instanceof Error ? error.message : 'The recording could not be saved.'} Download it if you want to keep it.`);
+      return false;
+    } finally {
+      setIsKeeping(false);
+    }
+  };
 
   const commitEdit = useCallback((
     nextNotes: TranscriptionNote[],
@@ -590,16 +681,22 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     setEditHistory((current) => [...current, result].slice(-MAX_EDIT_HISTORY));
     setRedoHistory([]);
     setResult({ ...result, ...resultPatch, notes: nextNotes });
-    if (resultPatch.bpm !== undefined) {
-      const nextBpm = String(resultPatch.bpm);
-      setBpmOverride(nextBpm);
-      setAppliedAnalysisKey(analysisKey(nextBpm, sensitivity, minNoteSteps));
-    }
+    if (resultPatch.bpm !== undefined) setTempoDraft(String(resultPatch.bpm));
     setSelectedNoteIndex(nextNotes.length === 0
       ? null
       : Math.max(0, Math.min(nextSelection ?? 0, nextNotes.length - 1)));
     setShelfSaved(false);
-  }, [minNoteSteps, result, selectedNoteIndex, sensitivity, stopPhrasePreview]);
+  }, [result, selectedNoteIndex, stopPhrasePreview]);
+
+  /** Lay the notes over a different tempo. No audio is read again. */
+  const applyTempo = (text: string) => {
+    const bpm = parseTempo(text);
+    if (!result || bpm === null || bpm === result.bpm) {
+      setTempoDraft(result ? String(result.bpm) : '');
+      return;
+    }
+    commitEdit(placeNotesOnGrid(result.notes, result.bpm, bpm, minNoteSteps), selectedNoteIndex, { bpm });
+  };
 
   const updateSelectedNote = useCallback((updater: (note: TranscriptionNote) => TranscriptionNote) => {
     if (!result || selectedNoteIndex === null || !result.notes[selectedNoteIndex]) return;
@@ -620,16 +717,13 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     stopPhrasePreview();
     setRedoHistory((current) => [...current, result].slice(-MAX_EDIT_HISTORY));
     setResult(previous);
-    if (previous.bpm !== result.bpm) {
-      setBpmOverride(String(previous.bpm));
-      setAppliedAnalysisKey(analysisKey(String(previous.bpm), sensitivity, minNoteSteps));
-    }
+    setTempoDraft(String(previous.bpm));
     setEditHistory((current) => current.slice(0, -1));
     setSelectedNoteIndex((current) => previous.notes.length === 0
       ? null
       : Math.min(current ?? 0, previous.notes.length - 1));
     setShelfSaved(false);
-  }, [editHistory, minNoteSteps, result, sensitivity, stopPhrasePreview]);
+  }, [editHistory, result, stopPhrasePreview]);
 
   const redoEdit = useCallback(() => {
     const next = redoHistory.at(-1);
@@ -638,15 +732,12 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     setEditHistory((current) => [...current, result].slice(-MAX_EDIT_HISTORY));
     setRedoHistory((current) => current.slice(0, -1));
     setResult(next);
-    if (next.bpm !== result.bpm) {
-      setBpmOverride(String(next.bpm));
-      setAppliedAnalysisKey(analysisKey(String(next.bpm), sensitivity, minNoteSteps));
-    }
+    setTempoDraft(String(next.bpm));
     setSelectedNoteIndex((current) => next.notes.length === 0
       ? null
       : Math.min(current ?? 0, next.notes.length - 1));
     setShelfSaved(false);
-  }, [minNoteSteps, redoHistory, result, sensitivity, stopPhrasePreview]);
+  }, [redoHistory, result, stopPhrasePreview]);
 
   const transposeAll = useCallback((semitones: number) => {
     if (!result) return;
@@ -684,7 +775,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     if (!result?.notes.length) return;
     const firstStep = Math.min(...result.notes.map((note) => note.startStep));
     if (firstStep <= 0) return;
-    commitEdit(result.notes.map((note) => ({ ...note, startStep: note.startStep - firstStep })));
+    commitEdit(result.notes.map((note) => asPlacedByHand({ ...note, startStep: note.startStep - firstStep })));
   }, [commitEdit, result]);
 
   const clearNotes = useCallback(() => {
@@ -692,30 +783,32 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     commitEdit([], null);
   }, [commitEdit, result]);
 
-  const previewPhrase = useCallback(() => {
-    if (!result?.notes.length) return;
+  const songBpm = currentSession.project.transport.bpm;
+  // Exactly the notes that will be placed. The preview plays these too.
+  const notesToPlace = result ? fitNotesToSong(result, songBpm, timing) : [];
+
+  const previewPhrase = async () => {
+    if (!notesToPlace.length) return;
     stopPhrasePreview();
     setPreviewingPhrase(true);
-    const orderedNotes = result.notes
-      .map((note, index) => ({ index, note }))
-      .sort((left, right) => left.note.startStep - right.note.startStep);
-    const firstStep = orderedNotes[0].note.startStep;
-    const stepMs = 60_000 / result.bpm / 4;
-    const trackType = inferMelodyTrackType(result.notes);
-    orderedNotes.forEach(({ index, note }) => {
-      const timeoutId = window.setTimeout(() => {
-        setSelectedNoteIndex(index);
-        void auditionInstrumentNote(trackType, note.note, note.velocity);
-      }, Math.max(0, (note.startStep - firstStep) * stepMs));
-      phrasePreviewTimeoutsRef.current.push(timeoutId);
-    });
-    const finalStep = Math.max(...orderedNotes.map(({ note }) => note.startStep + note.durationSteps));
-    const completionId = window.setTimeout(
-      stopPhrasePreview,
-      Math.max(120, (finalStep - firstStep) * stepMs + 120),
+    const token = previewTokenRef.current;
+    const phrase = [...notesToPlace].sort((left, right) => left.startStep - right.startStep);
+    const firstStep = phrase[0].startStep;
+    const stop = await auditionPhrase(
+      inferMelodyTrackType(phrase),
+      phrase.map((note) => ({ ...note, startStep: note.startStep - firstStep })),
     );
-    phrasePreviewTimeoutsRef.current.push(completionId);
-  }, [auditionInstrumentNote, result, stopPhrasePreview]);
+    if (token !== previewTokenRef.current) {
+      stop();
+      return;
+    }
+    stopPreviewNotesRef.current = stop;
+    const lastStep = Math.max(...phrase.map((note) => note.startStep + note.durationSteps));
+    previewEndTimerRef.current = window.setTimeout(
+      stopPhrasePreview,
+      (lastStep - firstStep) * (60_000 / songBpm / 4) + 250,
+    );
+  };
 
   const auditionSelected = useCallback(() => {
     if (!result || selectedNoteIndex === null) return;
@@ -724,33 +817,36 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     void auditionInstrumentNote(inferMelodyTrackType(result.notes), note.note, note.velocity);
   }, [auditionInstrumentNote, result, selectedNoteIndex]);
 
-  const addLaneToSong = useCallback(() => {
+  // The original recording is kept whenever its notes are used. If storage
+  // refuses it, stay open so it can still be downloaded.
+  const closeKeepingSource = async () => {
+    if (await keepSource()) handleClose();
+  };
+
+  const addLaneToSong = () => {
     if (!result?.notes.length) return;
-    const appended = appendTranscriptionToSession(currentSession, result, {
-      laneName,
-      startPattern: placementPattern,
-    });
+    const options = { laneName, startPattern: placementPattern, timing };
+    const appended = appendTranscriptionToSession(currentSession, result, options);
     if (!appended) {
-      onNotify?.('error', 'Phrase does not fit', 'Start it as a new project, choose an earlier pattern, or shorten the source and analyze again.');
+      onNotify?.('error', 'Phrase does not fit', 'Start it as a new project, or place it on an earlier pattern.');
       return;
     }
-    loadTranscribedSession(appended.session);
+    commitSession((session) => appendTranscriptionToSession(session, result, options)?.session ?? session);
     onNotify?.(
       'success',
-      'Melody lane added',
-      `${appended.placedNoteCount} notes placed from Pattern ${appended.startPattern + 1}${appended.addedPatternCount ? ` · ${appended.addedPatternCount} pattern${appended.addedPatternCount === 1 ? '' : 's'} added` : ''}.`,
+      `${laneName.trim() || 'Melody'} added`,
+      `${appended.placedNoteCount} notes from Pattern ${appended.startPattern + 1}${appended.addedPatternCount ? `, with ${appended.addedPatternCount} pattern${appended.addedPatternCount === 1 ? '' : 's'} added to fit` : ''}.`,
     );
-    handleClose();
-  }, [currentSession, handleClose, laneName, loadTranscribedSession, onNotify, placementPattern, result]);
+    void closeKeepingSource();
+  };
 
-  const startNewProject = useCallback(() => {
+  const startNewProject = () => {
     if (!result?.notes.length) return;
     const session = buildSessionFromTranscription(result, sourceName(sourceLabel));
     session.project.tracks[0].name = laneName.trim() || 'Transcribed melody';
     loadTranscribedSession(session);
-    onNotify?.('success', 'New transcription project', `${result.notes.length} editable notes loaded in a fresh project.`);
-    handleClose();
-  }, [handleClose, laneName, loadTranscribedSession, onNotify, result, sourceLabel]);
+    void closeKeepingSource();
+  };
 
   const saveToShelf = useCallback(() => {
     if (!result?.notes.length) return;
@@ -767,17 +863,17 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     onNotify?.('success', 'Saved to capture shelf', `${noteCount} notes are ready in Piano roll.`);
   }, [laneName, onNotify, result, sourceLabel]);
 
-  const draftAnalysisKey = analysisKey(bpmOverride, sensitivity, minNoteSteps);
+  const draftAnalysisKey = analysisKey(sensitivity, minNoteSteps);
   const analysisDirty = status === 'ready' && draftAnalysisKey !== appliedAnalysisKey;
   const confidencePercent = result ? Math.round(result.confidence * 100) : 0;
   const selectedNote = result && selectedNoteIndex !== null ? result.notes[selectedNoteIndex] ?? null : null;
   const firstPhraseStep = result?.notes.length
     ? Math.min(...result.notes.map((note) => note.startStep))
     : 0;
-  const phraseStepCount = result?.notes.reduce(
+  const phraseStepCount = notesToPlace.reduce(
     (max, note) => Math.max(max, note.startStep + note.durationSteps),
     1,
-  ) ?? 1;
+  );
   const startPattern = placementPattern;
   const requiredPatternCount = Math.ceil(
     ((startPattern * currentSession.project.transport.stepsPerPattern) + phraseStepCount)
@@ -807,7 +903,8 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
     <div
       aria-modal="true"
       className="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(4,7,11,0.78)] p-2 backdrop-blur-sm sm:p-4"
-      onClick={handleClose}
+      aria-label="Transcribe a melody"
+      onClick={() => leaveWith(handleClose)}
       role="dialog"
     >
       <div
@@ -820,26 +917,22 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[var(--accent)]">
                 <AudioWaveform className="h-4 w-4" />
-                <span className="section-label text-[var(--accent)]">Melody transcriber</span>
+                <span className="section-label text-[var(--accent)]">Transcribe a melody</span>
               </div>
-              <h2 className="mt-1.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                Turn audio into an editable lane
-              </h2>
-              <p className="mt-1 max-w-[72ch] text-[12px] leading-5 text-[var(--text-secondary)]">
-                Record or upload a phrase, review every detected note, then add it to this song without replacing your work. Analysis stays on this device.
+              <p className="mt-1.5 max-w-[68ch] text-[13px] leading-5 text-[var(--text-secondary)]">
+                Turns one sung or played line into notes you can edit. Chords and full songs do not read well. Audio stays on this device.
               </p>
             </div>
             <button
               aria-label="Close transcriber"
               className="ghost-icon-button flex h-9 w-9 shrink-0 items-center justify-center"
               data-ui-sound="nav"
-              onClick={handleClose}
+              onClick={() => leaveWith(handleClose)}
               type="button"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
-          <TranscriberProgress status={status} />
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
@@ -847,7 +940,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
             <button
               className="group flex min-h-[74px] items-center gap-3 rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-4 py-3 text-left transition-colors hover:border-[rgba(114,217,255,0.35)] hover:bg-[rgba(114,217,255,0.05)] disabled:cursor-not-allowed disabled:opacity-50"
               disabled={working || status === 'recording' || status === 'requesting'}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => leaveWith(() => fileInputRef.current?.click())}
               type="button"
             >
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.03)] text-[var(--accent)]">
@@ -887,7 +980,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
               <button
                 className="group flex min-h-[74px] items-center gap-3 rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-4 py-3 text-left transition-colors hover:border-[rgba(248,113,113,0.35)] hover:bg-[rgba(248,113,113,0.05)] disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={working || status === 'requesting'}
-                onClick={() => void startRecording()}
+                onClick={() => leaveWith(() => void startRecording())}
                 type="button"
               >
                 <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.03)] text-[var(--danger)]">
@@ -895,7 +988,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                 </span>
                 <span>
                   <span className="block text-[12px] font-semibold text-[var(--text-primary)]">{status === 'requesting' ? 'Waiting for microphone…' : 'Record a phrase'}</span>
-                  <span className="mt-1 block text-[11px] leading-4 text-[var(--text-tertiary)]">Live level meter · automatic stop at 90 seconds</span>
+                  <span className="mt-1 block text-[11px] leading-4 text-[var(--text-tertiary)]">Up to 90 seconds</span>
                 </span>
               </button>
             )}
@@ -908,8 +1001,14 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
             />
           </section>
 
-          {status === 'idle' ? (
-            <p className="mt-4 text-[12px] leading-5 text-[var(--text-secondary)]">For clearer notes, sing, hum, or play one melody at a time. Chords and full mixes can confuse pitch detection.</p>
+          {status === 'requesting' ? (
+            <button className="control-chip mt-3 px-3 py-2 text-[11px]" onClick={resetState} type="button">Cancel</button>
+          ) : null}
+
+          {status === 'idle' || status === 'error' ? (
+            <div className="mt-5">
+              <SavedRecordings onTranscribe={(blob, name) => leaveWith(() => void ingestAudio(blob, name, true))} />
+            </div>
           ) : null}
 
           {status === 'recording' ? (
@@ -958,7 +1057,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
               <p className="mt-2 text-[11px] leading-5 text-[var(--text-tertiary)]">
                 {status === 'analyzing' ? 'The analyzer is running in the background, so the rest of the studio stays responsive.' : 'Reading the source and building a local waveform preview.'}
               </p>
-              <button className="control-chip mt-3 px-3 py-2 text-[11px]" onClick={resetState} type="button">Cancel analysis</button>
+              <button className="control-chip mt-3 px-3 py-2 text-[11px]" onClick={cancelCurrentAnalysis} type="button">Cancel</button>
             </section>
           ) : null}
 
@@ -966,8 +1065,14 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
             <section className="mt-4 flex items-start gap-3 rounded-[3px] border border-[rgba(248,113,113,0.3)] bg-[rgba(248,113,113,0.07)] px-4 py-4 text-[12px] leading-5 text-[var(--danger)]">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
-                <div className="font-semibold">Could not finish that take</div>
+                <div className="font-semibold">That did not work</div>
                 <div className="mt-1 text-[var(--text-secondary)]">{errorMessage}</div>
+                {sourceAudio ? (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button className="control-chip min-h-9 px-3 py-1.5 text-[11px]" onClick={() => void ingestAudio(sourceAudio.blob, sourceLabel, sourceAudio.kept)} type="button">Try again</button>
+                    <button className="control-chip min-h-9 px-3 py-1.5 text-[11px]" onClick={() => downloadBlob(sourceAudio.blob, recordingFileName(sourceName(sourceLabel), sourceAudio.blob.type))} type="button">Download the audio</button>
+                  </div>
+                ) : null}
               </div>
             </section>
           ) : null}
@@ -979,7 +1084,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                   <div className="flex items-center gap-2">
                     <FileAudio className="h-4 w-4 text-[var(--accent)]" />
                     <div className="min-w-0">
-                      <div className="section-label">Source</div>
+                      <div className="section-label">Original audio</div>
                       <div className="mt-1 truncate text-[12px] font-medium text-[var(--text-primary)]">{sourceLabel}</div>
                     </div>
                   </div>
@@ -992,6 +1097,17 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                     </div>
                   ) : null}
                   {sourceUrl ? <audio className="mt-3 h-9 w-full" controls preload="metadata" src={sourceUrl} /> : null}
+                  {sourceAudio && !sourceAudio.kept ? (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button className="control-chip flex min-h-9 items-center gap-1.5 px-3 py-1.5 text-[11px]" disabled={isKeeping} onClick={() => void keepSource()} type="button">
+                        <Check className="h-3.5 w-3.5" /> {isKeeping ? 'Saving…' : 'Keep recording'}
+                      </button>
+                      <button className="control-chip flex min-h-9 items-center gap-1.5 px-3 py-1.5 text-[11px]" onClick={() => downloadBlob(sourceAudio.blob, recordingFileName(laneName, sourceAudio.blob.type))} type="button">
+                        <Download className="h-3.5 w-3.5" /> .{recordingExtension(sourceAudio.blob.type)}
+                      </button>
+                    </div>
+                  ) : null}
+                  {sourceMessage ? <p className="mt-2 text-[12px] leading-5 text-[var(--warning)]" role="alert">{sourceMessage}</p> : null}
                   <div className="mt-3 grid grid-cols-2 gap-2">
                     <ResultStat label="Notes" value={String(result.notes.length)} />
                     <ResultStat label="Tempo" value={result.notes.length > 0 ? `${result.bpm}` : '—'} />
@@ -1011,19 +1127,19 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <SlidersHorizontal className="h-4 w-4 text-[var(--accent)]" />
-                      <span className="section-label">Analysis cleanup</span>
+                      <span className="section-label">Adjust the reading</span>
                     </div>
-                    {analysisDirty ? <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-[var(--warning)]">Changes pending</span> : null}
+                    {analysisDirty ? <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-[var(--warning)]">Not applied yet</span> : null}
                   </div>
                   <label className="mt-3 grid gap-1.5">
                     <span className="flex items-center justify-between text-[10px] font-mono uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
                       <span>Tempo</span>
                       <button
                         className="text-[var(--accent)] hover:text-[var(--text-primary)]"
-                        onClick={() => setBpmOverride(String(currentSession.project.transport.bpm))}
+                        onClick={() => applyTempo(String(songBpm))}
                         type="button"
                       >
-                        Use song {currentSession.project.transport.bpm}
+                        Use song {songBpm}
                       </button>
                     </span>
                     <div className="flex gap-2">
@@ -1033,10 +1149,14 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                         inputMode="numeric"
                         max={220}
                         min={40}
-                        onChange={(event) => setBpmOverride(event.target.value)}
-                        value={bpmOverride}
+                        onBlur={() => applyTempo(tempoDraft)}
+                        onChange={(event) => setTempoDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') applyTempo(tempoDraft);
+                        }}
+                        value={tempoDraft}
                       />
-                      <button className="control-chip px-3 text-[10px] uppercase tracking-[0.12em]" onClick={() => setBpmOverride('')} type="button">Auto</button>
+                      <button className="control-chip px-3 text-[10px] uppercase tracking-[0.12em]" disabled={heardTempo === null || heardTempo === result.bpm} onClick={() => applyTempo(String(heardTempo ?? ''))} type="button">Heard{heardTempo ? ` ${heardTempo}` : ''}</button>
                     </div>
                   </label>
                   <label className="mt-3 grid gap-1.5">
@@ -1075,11 +1195,11 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                     className="control-chip mt-3 flex h-9 w-full items-center justify-center gap-2 text-[10px] font-semibold uppercase tracking-[0.14em]"
                     data-active={analysisDirty ? 'true' : 'false'}
                     disabled={!analysisDirty}
-                    onClick={applyAnalysis}
+                    onClick={() => analyzeAgain(sensitivity, minNoteSteps)}
                     type="button"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
-                    Reanalyze with changes
+                    Read the audio again
                   </button>
                 </section>
               </div>
@@ -1087,8 +1207,8 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
               <section className="min-w-0 rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="section-label">Detected melody</div>
-                    <p className="mt-1 text-[11px] leading-5 text-[var(--text-secondary)]">Select a block to hear it, shift its pitch or timing, or remove it before anything reaches the song.</p>
+                    <div className="section-label">Notes heard</div>
+                    <p className="mt-1 text-[11px] leading-5 text-[var(--text-secondary)]">Click a note to hear it. Drag to move it, or drag its right edge to change its length.</p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <button
@@ -1096,11 +1216,12 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                       className="control-chip flex items-center gap-1.5 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.12em]"
                       data-active={previewingPhrase ? 'true' : 'false'}
                       disabled={result.notes.length === 0}
-                      onClick={previewingPhrase ? stopPhrasePreview : previewPhrase}
+                      onClick={previewingPhrase ? stopPhrasePreview : () => void previewPhrase()}
+                      title="Plays the notes on a synth, exactly as they will be placed"
                       type="button"
                     >
                       {previewingPhrase ? <Square className="h-3 w-3 fill-current" /> : <Play className="h-3 w-3 fill-current" />}
-                      {previewingPhrase ? 'Stop' : 'Play phrase'}
+                      {previewingPhrase ? 'Stop' : 'Play notes'}
                     </button>
                     <button className="control-chip flex items-center gap-1.5 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.12em]" onClick={addManualNote} type="button">
                       <Plus className="h-3 w-3" /> Add note
@@ -1150,7 +1271,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                       onUndo={undoEdit}
                       onRedo={redoEdit}
                       onEdit={(index, pitch, start, duration) => commitEdit(result.notes.map((note, candidate) => candidate === index
-                        ? { ...transposeNote(note, pitch), startStep: Math.max(0, note.startStep + start), durationSteps: Math.max(1, Math.min(32, note.durationSteps + duration)) }
+                        ? asPlacedByHand({ ...transposeNote(note, pitch), startStep: Math.max(0, note.startStep + start), durationSteps: Math.max(1, Math.min(NOTE_GATE_MAX, note.durationSteps + duration)) })
                         : note), index)}
                       onSelect={(index) => {
                         setSelectedNoteIndex(index);
@@ -1165,9 +1286,9 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                         noteNumber={(selectedNoteIndex ?? 0) + 1}
                         onAudition={auditionSelected}
                         onDelete={deleteSelectedNote}
-                        onDurationChange={(steps) => updateSelectedNote((note) => ({ ...note, durationSteps: Math.max(1, Math.min(32, note.durationSteps + steps)) }))}
+                        onDurationChange={(steps) => updateSelectedNote((note) => asPlacedByHand({ ...note, durationSteps: Math.max(1, Math.min(NOTE_GATE_MAX, note.durationSteps + steps)) }))}
                         onPitchChange={(semitones) => updateSelectedNote((note) => transposeNote(note, semitones))}
-                        onStartChange={(steps) => updateSelectedNote((note) => ({ ...note, startStep: Math.max(0, note.startStep + steps) }))}
+                        onStartChange={(steps) => updateSelectedNote((note) => asPlacedByHand({ ...note, startStep: Math.max(0, note.startStep + steps) }))}
                       />
                     ) : null}
                   </div>
@@ -1184,7 +1305,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                     <div className="mt-4 flex flex-wrap justify-center gap-2">
                       <button
                         className="control-chip flex items-center gap-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.12em]"
-                        onClick={signalQuality === 'silent' ? () => void startRecording() : rescueQuietTake}
+                        onClick={signalQuality === 'silent' ? () => leaveWith(() => void startRecording()) : rescueQuietTake}
                         type="button"
                       >
                         {signalQuality === 'silent' ? <Mic className="h-3.5 w-3.5" /> : <Wand2 className="h-3.5 w-3.5" />}
@@ -1250,16 +1371,32 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                 </div>
 
                 {tempoMismatch ? (
-                  <div className="mt-3 flex items-start justify-between gap-3 rounded-[3px] border border-[rgba(114,217,255,0.22)] bg-[rgba(114,217,255,0.05)] px-3 py-3 text-[10px] leading-4 text-[var(--text-secondary)]">
-                    <span>This phrase is mapped at {result.bpm} BPM; the song runs at {currentSession.project.transport.bpm} BPM.</span>
-                    <button
-                      className="shrink-0 font-mono uppercase tracking-[0.12em] text-[var(--accent)]"
-                      onClick={() => setBpmOverride(String(currentSession.project.transport.bpm))}
-                      type="button"
-                    >
-                      Match song
-                    </button>
-                  </div>
+                  <fieldset className="mt-4">
+                    <legend className="section-label">You performed at about {result.bpm} BPM. The song is {songBpm}.</legend>
+                    <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                      {([
+                        ['recorded-speed', 'Keep my speed', 'Sounds as you performed it. Notes snap to the song’s grid.'],
+                        ['song-tempo', `Follow the song at ${songBpm}`, `Keeps your beats. Plays ${songBpm > result.bpm ? 'faster' : 'slower'} than you performed it.`],
+                      ] as const).map(([value, label, detail]) => (
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-[3px] border border-[var(--border-soft)] px-3 py-2.5 has-[:checked]:border-[var(--accent)]" key={value}>
+                          <input
+                            checked={timing === value}
+                            className="mt-1"
+                            name="transcription-timing"
+                            onChange={() => {
+                              stopPhrasePreview();
+                              setTiming(value);
+                            }}
+                            type="radio"
+                          />
+                          <span>
+                            <span className="block text-[12px] font-medium text-[var(--text-primary)]">{label}</span>
+                            <span className="mt-0.5 block text-[11px] leading-4 text-[var(--text-secondary)]">{detail}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
                 ) : null}
               </section>
             </div>
@@ -1270,7 +1407,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               {status === 'ready' ? (
-                <button className="control-chip px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.14em]" onClick={resetState} type="button">Start over</button>
+                <button className="control-chip px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.14em]" onClick={() => leaveWith(resetState)} type="button">Start over</button>
               ) : null}
             </div>
             <div className="flex flex-1 flex-wrap justify-end gap-2">
@@ -1298,7 +1435,7 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
                 disabled={status !== 'ready' || !result?.notes.length || !canAppend || analysisDirty}
                 onClick={addLaneToSong}
                 title={analysisDirty
-                  ? 'Reanalyze the pending cleanup changes first'
+                  ? 'Read the audio again first, or put the settings back'
                   : canAppend
                     ? `Add at Pattern ${startPattern + 1} without replacing the song`
                     : 'The phrase is too long to fit after this pattern'}
@@ -1313,32 +1450,27 @@ export const SongTranscriber = ({ open, onClose, onNotify }: SongTranscriberProp
             <div className="mt-2 text-right text-[10px] text-[var(--warning)]">This phrase extends past Pattern {MAX_PATTERN_COUNT}; start it as a new project or shorten the source.</div>
           ) : null}
         </footer> : null}
+        {pendingLeave ? (
+          <KeepRecordingPrompt
+            detail={hasUnkeptRecording
+              ? (hasUnusedEdits ? 'Your note changes are not saved with it.' : undefined)
+              : 'They have not been added to a song.'}
+            isSaving={isKeeping}
+            onDiscard={() => {
+              setPendingLeave(null);
+              pendingLeave.next();
+            }}
+            onKeep={sourceAudio && !sourceAudio.kept ? () => {
+              void keepSource().then((kept) => {
+                setPendingLeave(null);
+                if (kept) pendingLeave.next();
+              });
+            } : undefined}
+            onStay={() => setPendingLeave(null)}
+            title={status === 'recording' ? 'Stop and discard this recording?' : hasUnkeptRecording ? 'Keep this recording?' : 'Discard your changed notes?'}
+          />
+        ) : null}
       </div>
-    </div>
-  );
-};
-
-const TranscriberProgress = ({ status }: { status: TranscriberStatus }) => {
-  const activeIndex = status === 'idle' || status === 'recording'
-    ? 0
-    : status === 'decoding' || status === 'analyzing'
-      ? 1
-      : status === 'ready'
-        ? 2
-        : 0;
-  return (
-    <div className="mt-4 grid grid-cols-3 overflow-hidden rounded-[3px] border border-[var(--border-soft)]">
-      {['Input', 'Analyze', 'Review + use'].map((label, index) => (
-        <div
-          className="flex items-center gap-2 border-r border-[var(--border-soft)] px-3 py-2 last:border-r-0"
-          data-active={index === activeIndex ? 'true' : 'false'}
-          key={label}
-          style={{ background: index === activeIndex ? 'rgba(114,217,255,0.08)' : 'rgba(255,255,255,0.015)' }}
-        >
-          <span className="font-mono text-[9px] text-[var(--accent)]">0{index + 1}</span>
-          <span className="truncate text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--text-secondary)]">{label}</span>
-        </div>
-      ))}
     </div>
   );
 };
@@ -1465,7 +1597,7 @@ const TranscriptionTimeline = ({
                 if (!current || current.index !== index) return;
                 current.pitch = current.resize ? 0 : Math.max(24 - note.midi, Math.min(108 - note.midi, Math.round((current.y - event.clientY) * pitchSpan / 166)));
                 const steps = Math.round((event.clientX - current.x) * totalSteps / timelineWidth);
-                current.steps = current.resize ? Math.max(1 - note.durationSteps, Math.min(32 - note.durationSteps, steps)) : Math.max(-note.startStep, steps);
+                current.steps = current.resize ? Math.max(1 - note.durationSteps, Math.min(NOTE_GATE_MAX - note.durationSteps, steps)) : Math.max(-note.startStep, steps);
                 setDragPreview({ index, pitch: current.pitch, steps: current.steps, resize: current.resize });
               }}
               onPointerUp={() => {

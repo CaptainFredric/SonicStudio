@@ -17,7 +17,7 @@ for (let i = 0; i < samples; i += 1) {
   const hz = [440, 523.25, 659.25][Math.floor(i / rate)];
   wav.writeInt16LE(Math.round(10000 * envelope * Math.sin(2 * Math.PI * hz * i / rate)), 44 + i * 2);
 }
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.SONIC_BROWSER_CHANNEL });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 page.setDefaultTimeout(15000);
 const url = process.env.SONIC_TEST_URL || 'http://127.0.0.1:3000/';

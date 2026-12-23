@@ -34,8 +34,6 @@ export const loadOnboardingStatus = (): OnboardingStatus => (
   ))
 );
 
-export const shouldAutoOpenOnboarding = () => loadOnboardingStatus() === 'new';
-
 export const markOnboardingCompleted = () => {
   persistStatus('completed');
 };
