@@ -166,7 +166,7 @@ export const START_OPTIONS: StartOption[] = [
     mark: 'AD',
   },
   {
-    body: 'A cleaner grid with drums, bass, lead, and pad lanes ready to sketch on immediately.',
+    body: 'Empty drum, bass, lead, and pad lanes.',
     focus: 'Start blank',
     genre: 'Blank canvas',
     bpm: 120,

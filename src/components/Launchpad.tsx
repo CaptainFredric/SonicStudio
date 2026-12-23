@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 
 import { useAudio } from '../context/AudioContext';
-import type { SessionTemplateId } from '../project/schema';
+import { hasAnyNotes, type SessionTemplateId } from '../project/schema';
 import { loadRecordedNotePresets, subscribeRecordedNotePresets, type RecordedNotePreset } from '../services/recordedNoteLibrary';
 import { type StartOption, START_OPTIONS, FEATURED_IDS, FEATURED_POOL } from './launchpadScenes';
 
@@ -27,7 +27,6 @@ const FEATURED_DAY_INDEX = Math.floor(Date.now() / 86_400_000);
 type LibraryFilterId = 'featured' | 'all' | 'club' | 'hooks' | 'drift' | 'acoustic' | 'clean';
 
 interface LaunchpadProps {
-  isInitialized: boolean;
   isOpen: boolean;
   onClose: () => void;
   onImportMidi: () => void;
@@ -35,7 +34,6 @@ interface LaunchpadProps {
   onSelectTemplate: (templateId: SessionTemplateId) => void;
   onStartGuide: () => void;
   onTranscribeSong: () => void;
-  onWakeAudio: () => void;
 }
 
 
@@ -126,7 +124,6 @@ const formatStoredRelative = (iso: string) => {
 };
 
 export const Launchpad = ({
-  isInitialized,
   isOpen,
   onClose,
   onImportMidi,
@@ -134,14 +131,13 @@ export const Launchpad = ({
   onSelectTemplate,
   onStartGuide,
   onTranscribeSong,
-  onWakeAudio,
 }: LaunchpadProps) => {
   const {
     loadScoresheet,
     projectName,
     saveScoresheet,
-    saveStatus,
     scoresheets,
+    tracks,
   } = useAudio();
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilterId>('featured');
   const [libraryQuery, setLibraryQuery] = useState('');
@@ -166,13 +162,8 @@ export const Launchpad = ({
     () => START_OPTIONS.filter((option) => matchesLibraryFilter(option, libraryFilter) && matchesLibraryQuery(option, libraryQuery)),
     [libraryFilter, libraryQuery],
   );
-  const recentScoresheets = useMemo(() => scoresheets.slice(0, 4), [scoresheets]);
   const recentRecordedNotes = useMemo(() => recordedNotes.slice(0, 4), [recordedNotes]);
-  const autosaveLabel = saveStatus === 'saving'
-    ? 'Autosaving now'
-    : saveStatus === 'error'
-      ? 'Save attention'
-      : 'Autosave ready';
+  const hasWork = hasAnyNotes(tracks);
 
   const scoresheetDraft = scoresheetName.projectName === projectName ? scoresheetName.value : projectName;
 
@@ -219,12 +210,24 @@ export const Launchpad = ({
   }
 
   return (
-    <section className="launchpad-panel mx-auto grid max-w-[1240px] gap-7 border border-[var(--border-strong)] px-5 py-6 md:min-h-[calc(100vh-1.5rem)] md:px-8 md:py-8">
+    <section className="launchpad-panel mx-auto grid max-w-[1240px] content-start gap-6 border border-[var(--border-strong)] px-5 py-6 md:min-h-[calc(100vh-1.5rem)] md:px-8 md:py-8">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-[var(--accent-strong)]">
           <Disc3 className="h-4 w-4" />
-          <span className="section-label text-[var(--accent-strong)]">Get started</span>
+          <span className="section-label text-[var(--accent-strong)]">Library</span>
         </div>
+        <div className="flex min-w-0 items-center gap-2">
+        {hasWork ? (
+          <button
+            className="control-chip flex min-h-9 min-w-0 items-center gap-2 px-3 text-[12px] font-medium"
+            data-active="true"
+            data-ui-sound="nav"
+            onClick={onClose}
+            type="button"
+          >
+            <span className="truncate">Back to {projectName}</span>
+          </button>
+        ) : null}
         <button
           aria-label="Close launchpad"
           className="ghost-icon-button flex h-9 w-9 items-center justify-center"
@@ -234,6 +237,7 @@ export const Launchpad = ({
         >
           <X className="h-4 w-4" />
         </button>
+        </div>
       </div>
 
       {/* The side column joins at lg rather than xl: below that it fell under
@@ -242,12 +246,11 @@ export const Launchpad = ({
       <div className="grid gap-7 lg:grid-cols-[minmax(0,1.08fr)_320px] lg:items-start xl:grid-cols-[minmax(0,1.08fr)_360px]">
         <div className="min-w-0 grid gap-6">
           <div className="border-b border-[var(--border-soft)] pb-4 md:pb-5">
-            <div className="section-label text-[var(--accent-strong)]">Browser-based music studio</div>
-            <h1 className="mt-2.5 max-w-[18ch] text-[clamp(2rem,4vw,3.8rem)] font-semibold leading-[0.98] tracking-[-0.045em] md:mt-3">
-              Make something you can hear in seconds.
+            <h1 className="text-[clamp(1.6rem,2.6vw,2.3rem)] font-semibold leading-tight tracking-[-0.03em]">
+              Start a track
             </h1>
-            <p className="mt-3 max-w-[64ch] text-sm leading-6 text-[var(--text-secondary)] md:mt-4 md:text-[15px]">
-              Start with a complete arrangement, change one part, and make it yours. No account, install, or setup ritual required.
+            <p className="mt-2 max-w-[64ch] text-sm leading-6 text-[var(--text-secondary)]">
+              Open a finished scene and change it, or begin with your own notes or audio. Your work is saved in this browser.
             </p>
           </div>
 
@@ -255,7 +258,7 @@ export const Launchpad = ({
             <div className="grid content-start gap-2">
               <PrimaryStartCard
                 badge="Featured scene"
-                body="Loads a complete scene with clips, lane parts, and a ready-to-go mix."
+                body="A finished arrangement. Every part can be changed."
                 eyebrow={`${recommended.genre} · ${recommended.bpm} BPM`}
                 mark={recommended.mark}
                 onClick={() => onSelectTemplate(recommended.id)}
@@ -269,36 +272,32 @@ export const Launchpad = ({
                 type="button"
               >
                 <Play className="h-3.5 w-3.5" />
-                Hear a demo
+                Open and play it
               </button>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
               <SecondaryStartCard
-                actionLabel="Start blank"
-                body="Starts clean with the core lanes set up and no extra material." 
+                body="Six empty lanes, no notes."
                 mark={blankGrid.mark}
                 onClick={() => onSelectTemplate(blankGrid.id)}
                 swatch={blankGrid.swatch}
                 title={blankGrid.label}
               />
               <SecondaryStartCard
-                actionLabel="Choose MIDI"
-                body="Import a MIDI file and begin editing right away."
+                body="Open the notes from a .mid file."
                 icon={<FileInput className="h-4 w-4" />}
                 onClick={onImportMidi}
                 title="Import MIDI"
               />
               <SecondaryStartCard
-                actionLabel="Transcribe audio"
-                body="Hum, sing, or upload a song. The studio writes the melody onto the grid."
+                body="Hum, sing, or play one line and get notes."
                 icon={<AudioWaveform className="h-4 w-4" />}
                 onClick={onTranscribeSong}
-                title="Transcribe a song"
+                title="Transcribe a melody"
               />
               <SecondaryStartCard
-                actionLabel="Start tour"
-                body="Open Song view and walk through the main controls first."
+                body="Eight steps through the main controls."
                 icon={<Sparkles className="h-4 w-4" />}
                 onClick={onStartGuide}
                 title="Take the tour"
@@ -309,9 +308,9 @@ export const Launchpad = ({
           <section className="surface-panel-strong launch-session-stack px-4 py-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <div className="section-label">Explore more scenes</div>
+                <div className="section-label">More scenes</div>
                 <div className="mt-2 text-sm font-medium text-[var(--text-primary)]">
-                  Browse the full catalog when you want a different genre, tempo, or starting shape.
+                  {START_OPTIONS.length} starting points in different genres and tempos.
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -408,99 +407,23 @@ export const Launchpad = ({
         </div>
 
         <aside className="surface-panel-strong px-4 py-4">
-          <div className="section-label">Quick start</div>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-2">
-            <LaunchStat label="Scenes" value={String(START_OPTIONS.length)} hint="ready to load" />
-            <LaunchStat label="Scoresheets" value={String(scoresheets.length)} hint="saved melodies" />
-            <LaunchStat label="Captured" value={String(recordedNotes.length)} hint="mic captures" />
-            <LaunchStat label="Export" value="WAV MIDI" hint="bounce, stems, MIDI" />
-          </div>
-
-          <div className="mt-5 grid gap-3 border-t border-[var(--border-soft)] pt-4">
-            <LaunchPathStep
-              body="Open a scene to hear a complete arrangement right away."
-              step="01"
-              title="Open a scene"
-            />
-            <LaunchPathStep
-              body="Press Play or Space. Audio wakes on first input, so you can start immediately."
-              step="02"
-              title="Hit play"
-            />
-            <LaunchPathStep
-              body="Use Pattern for loops, Song for structure, Piano roll for pitch, or Mix for balance."
-              step="03"
-              title="Change one part"
-            />
-          </div>
-
-          <section className="mt-5 grid gap-3 border-t border-[var(--border-soft)] pt-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 text-[var(--text-primary)]">
-                  <BookOpen className="h-4 w-4 text-[var(--accent)]" />
-                  <span className="section-label">Library storage</span>
-                </div>
-                <p className="mt-2 text-[11px] leading-5 text-[var(--text-secondary)]">
-                  Scenes, saved scoresheets, and captured notes are all kept here, so it is easy to pick up where you left off.
-                </p>
-              </div>
-              <span className="rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.03)] px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-secondary)]">
-                {autosaveLabel}
-              </span>
-            </div>
-
-            <div className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-3 py-3">
-              <div className="flex items-center gap-2 text-[var(--text-primary)]">
-                <HardDrive className="h-4 w-4 text-[var(--accent)]" />
-                <span className="section-label">Store current session</span>
-              </div>
-              <p className="mt-2 text-[11px] leading-5 text-[var(--text-secondary)]">
-                Save a local snapshot of the current session, arrangement, mix, and sounds before switching scenes.
-              </p>
-              <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] xl:grid-cols-1">
-                <input
-                  aria-label="Scoresheet name"
-                  className="control-field h-10 px-3 text-sm"
-                  onChange={(event) => setScoresheetName({ projectName, value: event.target.value })}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      saveCurrentSnapshot();
-                    }
-                  }}
-                  placeholder="Name this saved session"
-                  value={scoresheetDraft}
-                />
-                <button
-                  className="control-chip flex items-center justify-center gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
-                  data-active={storageFlash === 'saved' ? 'true' : 'false'}
-                  data-ui-sound="action"
-                  disabled={!scoresheetDraft.trim()}
-                  onClick={saveCurrentSnapshot}
-                  type="button"
-                >
-                  {storageFlash === 'saved' ? <BookOpen className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-                  {storageFlash === 'saved' ? 'Stored' : 'Store current'}
-                </button>
-              </div>
-            </div>
-
+          <section className="grid gap-3">
             <div className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-3 py-3">
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <div className="section-label">Saved scoresheets</div>
+                  <div className="section-label">Saved sessions</div>
                   <div className="mt-1 text-[11px] leading-5 text-[var(--text-secondary)]">
-                    Full browser-local snapshots you can reopen directly from the Library.
+                    Whole projects: notes, sounds, arrangement, and mix.
                   </div>
                 </div>
                 <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
-                  {scoresheets.length} stored
+                  {scoresheets.length}
                 </span>
               </div>
 
-              {recentScoresheets.length > 0 ? (
-                <div className="mt-3 grid gap-2">
-                  {recentScoresheets.map((sheet) => (
+              {scoresheets.length > 0 ? (
+                <div className="mt-3 grid max-h-[264px] gap-2 overflow-y-auto">
+                  {scoresheets.map((sheet) => (
                     <button
                       className="flex items-center justify-between gap-3 rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.02)] px-3 py-2 text-left transition-colors hover:bg-[rgba(255,255,255,0.04)]"
                       data-ui-sound="nav"
@@ -520,17 +443,49 @@ export const Launchpad = ({
                 </div>
               ) : (
                 <div className="mt-3 rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.02)] px-3 py-3 text-[11px] leading-5 text-[var(--text-secondary)]">
-                  No scoresheets yet. Save the current session once and it will be ready in Library for quick recall.
+                  None yet.
                 </div>
               )}
             </div>
 
             <div className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-3 py-3">
-              <div className="section-label">Captured note library</div>
-              <div className="mt-2 text-[11px] leading-5 text-[var(--text-secondary)]">
-                Capture saves are local too. Your newest saved notes appear here, not just starter scenes.
+              <div className="flex items-center gap-2 text-[var(--text-primary)]">
+                <HardDrive className="h-4 w-4 text-[var(--accent)]" />
+                <span className="section-label">Save a copy</span>
               </div>
-              {recentRecordedNotes.length > 0 ? (
+              <p className="mt-2 text-[11px] leading-5 text-[var(--text-secondary)]">
+                Your open project saves by itself. A named copy lets you come back to this version.
+              </p>
+              <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] xl:grid-cols-1">
+                <input
+                  aria-label="Name for the saved session"
+                  className="control-field h-10 px-3 text-sm"
+                  onChange={(event) => setScoresheetName({ projectName, value: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      saveCurrentSnapshot();
+                    }
+                  }}
+                  placeholder="Name this copy"
+                  value={scoresheetDraft}
+                />
+                <button
+                  className="control-chip flex items-center justify-center gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
+                  data-active={storageFlash === 'saved' ? 'true' : 'false'}
+                  data-ui-sound="action"
+                  disabled={!scoresheetDraft.trim()}
+                  onClick={saveCurrentSnapshot}
+                  type="button"
+                >
+                  {storageFlash === 'saved' ? <BookOpen className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                  {storageFlash === 'saved' ? 'Saved' : 'Save copy'}
+                </button>
+              </div>
+            </div>
+
+            {recentRecordedNotes.length > 0 ? (
+              <div className="rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-3 py-3">
+                <div className="section-label">Captured notes</div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   {recentRecordedNotes.map((note) => (
                     <div
@@ -544,40 +499,11 @@ export const Launchpad = ({
                     </div>
                   ))}
                 </div>
-              ) : (
-                <div className="mt-3 rounded-[2px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.02)] px-3 py-3 text-[11px] leading-5 text-[var(--text-secondary)]">
-                  No saved capture notes yet. Record a few notes in Capture and they will show up here next time.
-                </div>
-              )}
-            </div>
+              </div>
+            ) : null}
           </section>
 
           <div className="mt-5 flex flex-wrap gap-2 border-t border-[var(--border-soft)] pt-4">
-            {isInitialized ? (
-              <span
-                className="status-chip inline-flex items-center px-4 py-2 text-sm font-medium text-[var(--text-primary)]"
-                data-tone="ready"
-              >
-                Audio ready
-              </span>
-            ) : (
-              <button
-                className="control-chip px-4 py-2 text-sm font-medium text-[var(--text-primary)]"
-                data-ui-sound="transport"
-                onClick={onWakeAudio}
-                type="button"
-              >
-                Turn on audio
-              </button>
-            )}
-            <button
-              className="control-chip px-4 py-2 text-sm font-medium text-[var(--text-primary)]"
-              data-ui-sound="nav"
-              onClick={onClose}
-              type="button"
-            >
-              Back to studio
-            </button>
             <a
               className="control-chip inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[var(--text-primary)]"
               data-ui-sound="action"
@@ -588,9 +514,6 @@ export const Launchpad = ({
               <Coffee className="h-4 w-4" />
               Buy me a coffee
             </a>
-          </div>
-          <div className="mt-4 rounded-[3px] border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-4 py-3 text-[12px] leading-5 text-[var(--text-secondary)]">
-            SonicStudio is staying free for most people. If it helps your workflow, the support button above goes to Buy Me a Coffee.
           </div>
         </aside>
       </div>
@@ -646,7 +569,6 @@ const PrimaryStartCard = ({
 );
 
 const SecondaryStartCard = ({
-  actionLabel,
   body,
   icon,
   mark,
@@ -654,7 +576,6 @@ const SecondaryStartCard = ({
   swatch,
   title,
 }: {
-  actionLabel: string;
   body: string;
   icon?: React.ReactNode;
   mark?: string;
@@ -663,29 +584,24 @@ const SecondaryStartCard = ({
   title: string;
 }) => (
   <button
-    className="launchpad-secondary-card group text-left"
+    className="launchpad-secondary-card group flex items-center gap-3 text-left"
     onClick={onClick}
-    title={`${title}: ${body}`}
     type="button"
   >
-    <div className="flex items-start justify-between gap-3">
-      <div className="flex items-start gap-3 min-w-0">
-        <span
-          className="launchpad-mark-box mt-0.5"
-          style={swatch ? {
-            background: `${swatch[0]}14`,
-            borderColor: `${swatch[0]}55`,
-          } : undefined}
-        >
-          {icon ?? mark}
-        </span>
-        <div className="min-w-0">
-          <div className="text-sm font-semibold text-[var(--text-primary)]">{title}</div>
-        </div>
-      </div>
-      <ArrowRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]" />
-    </div>
-    <div className="mt-3 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--accent)]">{actionLabel}</div>
+    <span
+      className="launchpad-mark-box"
+      style={swatch ? {
+        background: `${swatch[0]}14`,
+        borderColor: `${swatch[0]}55`,
+      } : undefined}
+    >
+      {icon ?? mark}
+    </span>
+    <span className="min-w-0 flex-1">
+      <span className="block text-sm font-semibold text-[var(--text-primary)]">{title}</span>
+      <span className="mt-0.5 block text-[12px] leading-[1.4] text-[var(--text-secondary)]">{body}</span>
+    </span>
+    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]" />
   </button>
 );
 
@@ -741,38 +657,4 @@ const TemplateCard: React.FC<TemplateCardProps> = ({
     </div>
     <div className="text-[12px] leading-5 text-[var(--text-secondary)]">{option.body}</div>
   </button>
-);
-
-const LaunchPathStep = ({
-  body,
-  step,
-  title,
-}: {
-  body: string;
-  step: string;
-  title: string;
-}) => (
-  <div className="launchpad-step-row">
-    <span className="launchpad-step-index">{step}</span>
-    <div>
-      <div className="text-sm font-semibold text-[var(--text-primary)]">{title}</div>
-      <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">{body}</div>
-    </div>
-  </div>
-);
-
-const LaunchStat = ({
-  label,
-  value,
-  hint,
-}: {
-  label: string;
-  value: string;
-  hint?: string;
-}) => (
-  <div className="launch-stat border border-[var(--border-soft)] bg-[rgba(255,255,255,0.025)] px-4 py-3">
-    <div className="section-label">{label}</div>
-    <div className="mt-2 font-mono text-sm font-semibold tracking-[0.08em] text-[var(--text-primary)]">{value}</div>
-    {hint ? <div className="mt-1 text-[10px] leading-4 text-[var(--text-tertiary)]">{hint}</div> : null}
-  </div>
 );

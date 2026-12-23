@@ -102,7 +102,7 @@ export const ScoresheetsPanel = () => {
     <section className="surface-panel-strong p-4">
       <div className="flex items-center gap-2 text-[var(--text-primary)]">
         <BookOpen className="h-4 w-4 text-[var(--accent)]" />
-        <span className="section-label">Scoresheets</span>
+        <span className="section-label">Saved sessions</span>
       </div>
       <p className="mt-1 text-[11px] leading-5 text-[var(--text-secondary)]">
         Save many named sessions and switch between them. Each scoresheet is a full snapshot of tracks, arrangement, sounds, and tempo.
@@ -110,7 +110,7 @@ export const ScoresheetsPanel = () => {
 
       <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-stretch">
         <input
-          aria-label="Scoresheet name"
+          aria-label="Name for the saved session"
           className="control-field h-9 flex-1 px-3 text-sm"
           onChange={(event) => setNameDraft({ projectName, value: event.target.value })}
           onKeyDown={(event) => {
@@ -151,7 +151,7 @@ export const ScoresheetsPanel = () => {
                 event.dataTransfer.setData('text/plain', sheet.name);
                 event.dataTransfer.effectAllowed = 'copy';
               }}
-              title="Drag onto a lane to apply this scoresheet's most active melody to that lane."
+              title="Open it, or drag it onto a lane to copy its busiest melody there."
             >
               <div className="min-w-0">
                 {renamingId === sheet.id ? (
@@ -246,10 +246,10 @@ export const ScoresheetsPanel = () => {
                     : <Play className="h-3 w-3 fill-current" />}
                 </button>
                 <button
-                  aria-label={`Open scoresheet ${sheet.name}`}
+                  aria-label={`Open ${sheet.name}`}
                   className="ghost-icon-button flex h-7 w-7 items-center justify-center"
                   onClick={() => loadScoresheet(sheet.id)}
-                  title="Open this scoresheet"
+                  title="Open this session"
                   type="button"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />

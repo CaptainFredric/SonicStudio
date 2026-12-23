@@ -52,7 +52,7 @@ const normalizeScoresheet = (value: unknown): Scoresheet | null => {
     : `scoresheet_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const name = typeof value.name === 'string' && value.name.trim()
     ? value.name.trim().slice(0, 48)
-    : 'Untitled scoresheet';
+    : 'Untitled session';
   const savedAt = typeof value.savedAt === 'string' && value.savedAt
     ? value.savedAt
     : new Date().toISOString();
@@ -103,7 +103,7 @@ export const saveScoresheet = (
   options: { replaceId?: string } = {},
 ): Scoresheet[] => {
   const sheets = listScoresheets();
-  const cleanName = name.trim().slice(0, 48) || 'Untitled scoresheet';
+  const cleanName = name.trim().slice(0, 48) || 'Untitled session';
   const detected = detectKey(session.project.tracks);
   const detectedKey: ScoresheetKeySnapshot = {
     rootName: detected.rootName,

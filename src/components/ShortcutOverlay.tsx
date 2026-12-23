@@ -11,7 +11,7 @@ const GROUPS: Array<{ title: string; entries: ShortcutEntry[] }> = [
     title: 'Transport',
     entries: [
       { keys: 'Space', label: 'Play or pause' },
-      { keys: '⌥ R', label: 'Start or stop recording' },
+      { keys: '⌥ R', label: 'Start or stop recording the mix' },
       { keys: 'M', label: 'Toggle metronome' },
       { keys: '1-8', label: 'Jump to pattern A-H' },
     ],
@@ -89,7 +89,7 @@ const GROUPS: Array<{ title: string; entries: ShortcutEntry[] }> = [
     entries: [
       { keys: 'Drag', label: 'Drop a shelf string on a lane, cell, or arrangement row' },
       { keys: 'Tap', label: 'On touch, queue a string then tap a cell or lane to drop it' },
-      { keys: 'Drag', label: 'Drop a scoresheet on a lane to borrow its melody' },
+      { keys: 'Drag', label: 'Drop a saved session on a lane to borrow its melody' },
     ],
   },
   {

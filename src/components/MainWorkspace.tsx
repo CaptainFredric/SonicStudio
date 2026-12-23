@@ -70,10 +70,10 @@ import { LaneKeyChip } from './LaneKeyChip';
 import { TrackMeterBar } from './TrackMeterBar';
 import {
   NOTE_GATE_FINE_STEP,
-  NOTE_GATE_MAX,
   NOTE_GATE_MIN,
   NOTE_GATE_PRESETS,
   clampNoteGate,
+  noteGateSliderMax,
 } from '../utils/noteEditing';
 import { TrackIcon, getTrackPersonality } from '../utils/trackPersonality';
 import { useMediaQuery } from '../utils/useMediaQuery';
@@ -98,7 +98,7 @@ const TRACK_MAP_OPEN_KEY = 'sonicstudio:track-map-open';
 const COMPOSE_TOOLS_KEY = 'sonicstudio:compose-tools-open';
 const ADD_LANE_OPEN_KEY = 'sonicstudio:add-lane-open';
 const SONG_TIMELINE_ZOOM_KEY = 'sonicstudio:song-timeline-zoom';
-import { MAX_STEPS_PER_PATTERN, MIN_STEPS_PER_PATTERN, type InstrumentType, type NoteEvent, type Track } from '../project/schema';
+import { hasAnyNotes, MAX_STEPS_PER_PATTERN, MIN_STEPS_PER_PATTERN, type InstrumentType, type NoteEvent, type Track } from '../project/schema';
 
 const TRACK_BUTTONS = [
   { label: 'Kick', type: 'kick' as const, family: 'Rhythm' },
@@ -916,6 +916,8 @@ export const MainWorkspace = () => {
         return true;
     }
   }), [currentPattern, laneScope, pinnedTrackIds, selectedTrackId, tracks]);
+  const projectIsEmpty = !hasAnyNotes(tracks);
+  const [openLaneMenuId, setOpenLaneMenuId] = useState<string | null>(null);
   const laneHeaderPaddingClass = isMobileViewport
     ? (compactLanes ? 'px-3 py-2' : 'px-3.5 py-2.5')
     : compactLanes ? 'px-4 py-2' : 'px-4 py-2.5';
@@ -2727,8 +2729,10 @@ export const MainWorkspace = () => {
                   <div className="text-sm font-medium text-[var(--text-primary)] sm:mt-1">
                     {selectedTrack ? `${selectedTrack.name} in Pattern ${String.fromCharCode(65 + currentPattern)}` : 'Pick a lane to start writing'}
                   </div>
-                  <div className="mt-1 hidden text-[11px] text-[var(--text-secondary)] sm:block">
-                    {selectedTrack
+                  <div className={`mt-1 text-[11px] text-[var(--text-secondary)] ${projectIsEmpty ? '' : 'hidden sm:block'}`}>
+                    {projectIsEmpty
+                      ? isMobileViewport ? 'Tap a step to add a note, then press Play.' : 'Click any step to add a note, then press Play or the space bar.'
+                      : selectedTrack
                       ? `${countLabel(selectedTrackPattern.filter((step) => step.length > 0).length, 'active step')} · ${countLabel(selectedTrackPattern.reduce((sum, step) => sum + step.length, 0), 'note')} · ${isSelectedTrackDrum ? 'drum lane' : 'melodic lane'}`
                       : `${countLabel(tracks.length, 'track')} · ${countLabel(melodicTrackCount, 'melodic lane')}`}
                   </div>
@@ -3605,13 +3609,22 @@ export const MainWorkspace = () => {
                               >
                                 <Focus className="h-3.5 w-3.5" />
                               </StateActionBtn>
+                              <button
+                                aria-expanded={openLaneMenuId === track.id}
+                                aria-label={`More actions for ${track.name}`}
+                                className="ghost-icon-button flex h-9 w-7 items-center justify-center"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setOpenLaneMenuId((current) => (current === track.id ? null : track.id));
+                                }}
+                                title="More lane actions"
+                                type="button"
+                              >
+                                <MoreHorizontal className="h-3.5 w-3.5" />
+                              </button>
                             </span>
                           </div>
-                          <details className="lane-action-menu relative mt-1" onClick={(event) => event.stopPropagation()}>
-                            <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-[3px] px-1.5 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--text-tertiary)] hover:bg-white/5 hover:text-[var(--text-primary)]">
-                              <MoreHorizontal className="h-3.5 w-3.5" />
-                              More
-                            </summary>
+                          {openLaneMenuId === track.id ? (
                             <div className="mt-1 flex flex-wrap items-center gap-1 rounded-[3px] border border-[var(--border-soft)] bg-[var(--bg-panel-strong)] p-1.5">
                             <StateActionBtn
                               active={pinned}
@@ -3670,7 +3683,7 @@ export const MainWorkspace = () => {
                               <Trash2 className="h-3.5 w-3.5" />
                             </RowActionBtn>
                             </div>
-                          </details>
+                          ) : null}
                           </>
                           )}
                         </div>
@@ -4838,7 +4851,7 @@ export const MainWorkspace = () => {
                         aria-label="Note length"
                         aria-valuetext={`${selectedStepNote.gate.toFixed(2)} steps`}
                         className="mt-3"
-                        max={NOTE_GATE_MAX}
+                        max={noteGateSliderMax(selectedStepNote.gate)}
                         min={NOTE_GATE_MIN}
                         onChange={(event) => updateSelectedStepNote(normalizedSelectedStepNoteIndex, { gate: clampNoteGate(Number(event.target.value)) })}
                         step={NOTE_GATE_FINE_STEP}

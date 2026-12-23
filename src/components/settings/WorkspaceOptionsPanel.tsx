@@ -223,7 +223,7 @@ export const WorkspaceOptionsPanel = ({
             className="control-chip px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em]"
             onClick={() => {
               if (typeof window !== 'undefined') {
-                const confirmed = window.confirm('Restore default SonicStudio settings? This keeps your sessions and scoresheets, but resets visual/workflow preferences.');
+                const confirmed = window.confirm('Restore default SonicStudio settings? This keeps your sessions, but resets visual/workflow preferences.');
                 if (!confirmed) {
                   return;
                 }

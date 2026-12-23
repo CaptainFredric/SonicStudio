@@ -198,13 +198,13 @@ export const PreferencesPanel = ({
       <ul className="mt-2 grid gap-1 text-[12px] leading-5 text-[var(--text-secondary)]">
         <li>· Sessions stay on this browser profile on this device. Not your IP.</li>
         <li>· Different browser or device → different saves. Use Share to move work across.</li>
-        <li>· Clearing browser data deletes saved sessions, scoresheets, and preferences.</li>
+        <li>· Clearing browser data deletes your sessions, recordings, and preferences.</li>
       </ul>
       <button
         className="control-chip mt-4 flex w-full items-center justify-center gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--danger)]"
         onClick={() => {
           if (typeof window === 'undefined') return;
-          const ok = window.confirm('Clear all SonicStudio local data?\n\nThis deletes the current session, every saved scoresheet, all checkpoints, layouts, and preferences. The page will reload afterward. There is no undo.');
+          const ok = window.confirm('Clear all SonicStudio local data?\n\nThis deletes the current session, every saved session, all checkpoints, layouts, and preferences. The page will reload afterward. There is no undo.');
           if (!ok) return;
           try {
             const removable: string[] = [];
