@@ -5,11 +5,11 @@ import {
   NOTE_GATE_COARSE_STEP,
   NOTE_GATE_FINE_STEP,
   NOTE_GATE_JUMP_STEP,
-  NOTE_GATE_MAX,
   NOTE_GATE_MEDIUM_STEP,
   NOTE_GATE_MIN,
   NOTE_GATE_PRESETS,
   clampNoteGate,
+  noteGateSliderMax,
 } from '../../../../utils/noteEditing';
 import { noteToMidi, phraseRowsForNote, shiftNote } from '../../noteUtils';
 
@@ -284,7 +284,7 @@ export const NoteDetailEditor = ({
           aria-label="Note length"
           aria-valuetext={`${selectedPhraseNote.gate.toFixed(2)} steps`}
           className="mt-3 w-full"
-          max={NOTE_GATE_MAX}
+          max={noteGateSliderMax(selectedPhraseNote.gate)}
           min={NOTE_GATE_MIN}
           onChange={(event) => updateGate(Number(event.target.value))}
           step={NOTE_GATE_FINE_STEP}

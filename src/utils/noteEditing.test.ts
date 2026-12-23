@@ -23,7 +23,7 @@ describe('noteEditing', () => {
 
   it('keeps snap results inside the canonical bounds', () => {
     expect(snapNoteGate(0.01, NOTE_GATE_GRID_STEP)).toBe(NOTE_GATE_MIN);
-    expect(snapNoteGate(12, NOTE_GATE_GRID_STEP)).toBe(NOTE_GATE_MAX);
+    expect(snapNoteGate(NOTE_GATE_MAX + 4, NOTE_GATE_GRID_STEP)).toBe(NOTE_GATE_MAX);
   });
 
   it('shifts pitch windows at the MIDI limits without repeating rows', () => {

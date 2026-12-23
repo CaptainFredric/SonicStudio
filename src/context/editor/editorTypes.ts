@@ -63,7 +63,12 @@ export type EditorAction =
   | { type: 'MOVE_TRACK'; direction: 'up' | 'down'; trackId: string }
   | { type: 'MOVE_ARRANGER_CLIP'; clipId: string; startBeat: number; trackId: string }
   | { type: 'REORDER_TRACK'; trackId: string; toIndex: number }
+  /** Apply a prepared change to the open project as one undo step. */
+  | { type: 'COMMIT_SESSION'; edit: (session: StudioSession) => StudioSession }
+  /** Replace the open project. Clears undo history. */
   | { type: 'HYDRATE_SESSION'; session: StudioSession }
+  /** Put back an earlier editor state, undo history included. */
+  | { type: 'RESTORE_EDITOR_STATE'; state: EditorState }
   | { type: 'REDO' }
   | { type: 'REMOVE_ARRANGER_CLIP'; clipId: string }
   | { type: 'REMOVE_SAVED_SONG_SECTION'; savedSectionId: string }

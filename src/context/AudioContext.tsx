@@ -51,7 +51,7 @@ import {
   loadStudioPreferences,
   persistStudioPreferences,
 } from '../project/preferences';
-import { persistSessionWithResult, type PersistedCheckpoint } from '../project/storage';
+import { hasPersistedSession, persistSessionWithResult, type PersistedCheckpoint } from '../project/storage';
 import {
   downloadTrainingCorpus,
   summarizeTrainingCorpus,
@@ -64,7 +64,7 @@ import {
   listScoresheets,
   loadScoresheet as loadScoresheetService,
 } from '../services/scoresheets';
-import { setManualKeyOverride } from '../services/manualKeyOverride';
+import { getManualKeyOverride, setManualKeyOverride } from '../services/manualKeyOverride';
 import {
   renameScoresheet as renameScoresheetService,
   saveScoresheet as saveScoresheetService,
@@ -88,11 +88,12 @@ import {
   songLengthFromProject,
 } from './editor/reducer/reducerUtils';
 import { createSessionController } from './editor/sessionController';
-import { createCountInTokenController, createTransportController } from './editor/transportController';
+import { createCountInTokenController, createTransportController, type AuditionPhrase } from './editor/transportController';
 
 export type { BounceNormalizationMode, BounceTailMode, ExportScope } from '../services/workflowTypes';
 
 export interface StudioNotice {
+  action?: { label: string; run: () => void };
   detail?: string;
   id: number;
   title: string;
@@ -168,12 +169,16 @@ interface AudioContextType {
   loopRangeStartBeat: number | null;
   loadSessionTemplate: (templateId: SessionTemplateId) => void;
   loadTranscribedSession: (session: StudioSession) => void;
+  /** Apply a prepared change to the open project as a single undo step. */
+  commitSession: (edit: (session: StudioSession) => StudioSession) => void;
   newSession: () => void;
   metronomeEnabled: boolean;
   patternCount: number;
   previewTrack: (trackId: string, note?: string, sampleSliceIndex?: number, velocity?: number) => Promise<void>;
   auditionTrackVoicePreset: (trackId: string, presetId: string) => Promise<void>;
   auditionInstrumentNote: (type: import('../project/schema').InstrumentType, note: string, velocity?: number) => Promise<void>;
+  /** Play a phrase at the song's tempo with its real note lengths. Resolves to a stop function. */
+  auditionPhrase: AuditionPhrase;
   projectName: string;
   projectCheckpoints: PersistedCheckpoint[];
   scoresheets: Scoresheet[];
@@ -358,6 +363,8 @@ export const AudioProvider = ({
   const demoAutoplayRef = useRef(false);
 
   const project = editorState.history.present;
+  // Nothing saved yet, or a scene asked for by link: the user has not made this.
+  const [startsUntouched] = useState(() => Boolean(routeState?.requestedTemplate) || !hasPersistedSession());
   const {
     activeView,
     loopRangeEndBeat,
@@ -375,8 +382,14 @@ export const AudioProvider = ({
     ui: editorState.ui,
   }), [project, editorState.ui]);
 
-  const publishNotice = useCallback((tone: StudioNotice['tone'], title: string, detail?: string) => {
+  const publishNotice = useCallback((
+    tone: StudioNotice['tone'],
+    title: string,
+    detail?: string,
+    action?: StudioNotice['action'],
+  ) => {
     setLatestNotice((current) => ({
+      action,
       detail,
       id: (current?.id ?? 0) + 1,
       title,
@@ -624,6 +637,7 @@ export const AudioProvider = ({
 
   const {
     auditionInstrumentNote,
+    auditionPhrase,
     auditionTrackVoicePreset,
     previewTrack,
     resetTransportState,
@@ -669,6 +683,13 @@ export const AudioProvider = ({
     demoAutoplayRef.current = true;
   }, []);
 
+  // The project object as it was opened. Edits always produce a new object, so
+  // identity alone says whether anything has changed since.
+  const [openedProject, setOpenedProject] = useState<StudioSession['project'] | null>(startsUntouched ? project : null);
+  const commitSession = useCallback((edit: (session: StudioSession) => StudioSession) => {
+    dispatch({ type: 'COMMIT_SESSION', edit });
+  }, []);
+
   const {
     deleteCheckpoint,
     exportSession: exportSessionToFile,
@@ -677,17 +698,41 @@ export const AudioProvider = ({
     loadSessionTemplate,
     loadTranscribedSession,
     newSession,
+    openSavedSession,
     restoreCheckpoint,
     saveCheckpoint,
   } = useMemo(() => createSessionController({
     currentProject: project,
     currentUi: editorState.ui,
-    dispatchHydrateSession: (session) => dispatch({ type: 'HYDRATE_SESSION', session }),
+    dispatchHydrateSession: (session) => {
+      setOpenedProject(session.project);
+      dispatch({ type: 'HYDRATE_SESSION', session });
+    },
+    hasEdits: () => editorState.history.past.length > 0,
+    isCurrentProjectUntouched: () => openedProject === project,
+    onWorkReplaced: ({ projectName, recoveryPointSaved }) => {
+      const keyOverride = getManualKeyOverride();
+      publishNotice(
+        'info',
+        `${projectName} was set aside`,
+        recoveryPointSaved
+          ? 'A copy is kept in Settings, under Recovery.'
+          : 'Browser storage is full, so no recovery point could be kept. Bring it back now to export it.',
+        {
+          label: 'Bring it back',
+          run: () => {
+            resetTransportState();
+            dispatch({ type: 'RESTORE_EDITOR_STATE', state: editorState });
+            setManualKeyOverride(keyOverride);
+          },
+        },
+      );
+    },
     resetTransportState,
     setLastSavedAt,
     setProjectCheckpoints,
     setSaveStatus,
-  }), [editorState.ui, project, resetTransportState]);
+  }), [editorState, openedProject, project, publishNotice, resetTransportState]);
 
   const persistSessionNow = useCallback(() => {
     setSaveStatus('saving');
@@ -783,15 +828,13 @@ export const AudioProvider = ({
   const handleLoadScoresheet = useCallback((id: string) => {
     const sheet = loadScoresheetService(id);
     if (!sheet) return;
-    dispatch({ type: 'HYDRATE_SESSION', session: sheet.session });
+    openSavedSession(sheet.session);
     // Restore the manual key override the user had at save time so
     // reopening a scoresheet picks up where the user left off. A
     // sheet saved without an override clears any current pin so the
     // session resumes auto detection.
     setManualKeyOverride(sheet.manualKeyOverride ?? null);
-    resetTransportState();
-    setSaveStatus('idle');
-  }, [resetTransportState]);
+  }, [openSavedSession]);
   const handleRenameScoresheet = useCallback((id: string, name: string) => {
     setScoresheets(renameScoresheetService(id, name));
   }, []);
@@ -825,9 +868,11 @@ export const AudioProvider = ({
     initAudio,
     loadSessionTemplate,
     loadTranscribedSession,
+    commitSession,
     newSession,
     previewTrack,
     auditionInstrumentNote,
+    auditionPhrase,
     auditionTrackVoicePreset,
     saveScoresheet: handleSaveScoresheet,
     loadScoresheet: handleLoadScoresheet,
@@ -916,9 +961,11 @@ export const AudioProvider = ({
     initAudio,
     loadSessionTemplate,
     loadTranscribedSession,
+    commitSession,
     newSession,
     previewTrack,
     auditionInstrumentNote,
+    auditionPhrase,
     auditionTrackVoicePreset,
     rerunBounceHistory,
     restoreCheckpoint,

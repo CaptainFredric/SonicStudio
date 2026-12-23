@@ -1,15 +1,37 @@
 import type { Dispatch, SetStateAction } from 'react';
 
 import { createTrack, defaultNoteForTrack, getTrackVoicePresetDefinitions, type InstrumentType, type Project, type Track } from '../../project/schema';
+import { sanitizeExportFileName } from '../../utils/export';
+
+const PHRASE_LOOKAHEAD_MS = 120;
+
+export interface PhraseNote {
+  durationSteps: number;
+  note: string;
+  startStep: number;
+  velocity: number;
+}
+
+export type AuditionPhrase = (
+  type: InstrumentType,
+  notes: PhraseNote[],
+  onNote?: (index: number) => void,
+) => Promise<() => void>;
 
 interface TransportEngine {
   awaitAssetLoad: () => Promise<void>;
   init: () => Promise<void>;
   previewMetronomeTick: (isAccent: boolean) => void;
-  previewTrack: (track: Track, note: string, sampleSliceIndex?: number, velocity?: number) => void;
+  previewTrack: (
+    track: Track,
+    note: string,
+    sampleSliceIndex?: number,
+    velocity?: number,
+    timing?: { delaySeconds?: number; gate?: number },
+  ) => void;
   startRecording: () => Promise<void>;
   stop: () => void;
-  stopRecording: () => Promise<unknown>;
+  stopRecording: (fileStem?: string) => Promise<unknown>;
   syncProject: (project: Project) => void;
   togglePlayback: () => boolean;
   wakeContext: () => void;
@@ -181,7 +203,7 @@ export const createTransportController = ({
     await ensureAudioReady();
 
     if (isRecording) {
-      await engine.stopRecording();
+      await engine.stopRecording(`${sanitizeExportFileName(currentProject.metadata.name)}-mix`);
       setIsRecording(false);
       return;
     }
@@ -221,6 +243,24 @@ export const createTransportController = ({
     engine.previewTrack(auditionTrack, note, undefined, velocity);
   };
 
+  // Timers fire a little early and hand the engine the exact remaining delay,
+  // so notes land on the audio clock and a stop is still almost immediate.
+  const auditionPhrase: AuditionPhrase = async (type, notes, onNote) => {
+    const track = createTrack(type, { id: `audition-phrase-${type}`, name: `Audition ${type}` });
+    await ensureAudioReady();
+    const stepSeconds = 60 / currentProject.transport.bpm / 4;
+    const startedAt = performance.now() + PHRASE_LOOKAHEAD_MS;
+    const timers = notes.map((note, index) => {
+      const dueAt = startedAt + note.startStep * stepSeconds * 1000;
+      return window.setTimeout(() => {
+        const delaySeconds = Math.max(0.005, (dueAt - performance.now()) / 1000);
+        engine.previewTrack(track, note.note, undefined, note.velocity, { delaySeconds, gate: note.durationSteps });
+        onNote?.(index);
+      }, Math.max(0, dueAt - performance.now() - PHRASE_LOOKAHEAD_MS));
+    });
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  };
+
   // Audition a voice preset against a lane without committing the
   // change. Builds an in-memory preview track that merges the preset's
   // params and source onto the lane, then runs it through engine
@@ -243,6 +283,7 @@ export const createTransportController = ({
 
   return {
     auditionInstrumentNote,
+    auditionPhrase,
     auditionTrackVoicePreset,
     previewTrack,
     resetTransportState,

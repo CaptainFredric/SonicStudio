@@ -149,6 +149,10 @@ export interface TrackSource {
   activeSampleSlice: number | null;
   customSampleDataUrl?: string;
   customSampleName?: string;
+  /** Pitch the custom sample was recorded at. Without it the sample is tuned
+   *  as if it were the lane's built-in preset, which is how older sessions
+   *  sounded, so they keep sounding the same. */
+  customSampleRootNote?: string;
   detune: number;
   engine: SourceEngine;
   octaveShift: number;
@@ -1108,6 +1112,10 @@ const normalizeSource = (
     customSampleName: typeof candidate.customSampleName === 'string' && candidate.customSampleName.trim()
       ? candidate.customSampleName.trim()
       : undefined,
+    customSampleRootNote: typeof candidate.customSampleRootNote === 'string'
+      && /^[A-G]#?-?\d$/.test(candidate.customSampleRootNote)
+      ? candidate.customSampleRootNote
+      : undefined,
     detune: clamp(
       typeof candidate.detune === 'number' ? candidate.detune : presetSource?.detune ?? INITIAL_SOURCE.detune,
       -2400,
@@ -1803,7 +1811,31 @@ export const createArrangerClip = (
   trackId,
 });
 
-export const cloneProject = (project: Project): Project => JSON.parse(JSON.stringify(project)) as Project;
+/**
+ * Deep copy for undo history. Embedded samples can be hundreds of kilobytes of
+ * text and never change in place, so every copy shares the same string instead
+ * of storing the audio again for each undo step.
+ */
+export const cloneProject = (project: Project): Project => {
+  const withSource = [...project.tracks, ...project.trackSnapshots];
+  if (!withSource.some((entry) => entry.source.customSampleDataUrl)) {
+    return JSON.parse(JSON.stringify(project)) as Project;
+  }
+  const withoutAudio = <T extends { source: TrackSource }>(entry: T): T => ({
+    ...entry,
+    source: { ...entry.source, customSampleDataUrl: undefined },
+  });
+  const clone = JSON.parse(JSON.stringify({
+    ...project,
+    trackSnapshots: project.trackSnapshots.map(withoutAudio),
+    tracks: project.tracks.map(withoutAudio),
+  })) as Project;
+  [...clone.tracks, ...clone.trackSnapshots].forEach((entry, index) => {
+    const audio = withSource[index].source.customSampleDataUrl;
+    if (audio) entry.source.customSampleDataUrl = audio;
+  });
+  return clone;
+};
 
 export const createTrack = (
   type: InstrumentType,
@@ -2091,31 +2123,11 @@ export const createBlankProject = (projectName: string = 'Blank Grid'): Project 
     mode: 'PATTERN',
     trackOrder: BLANK_TRACK_ORDER,
   });
-  const [kickTrack, snareTrack, hihatTrack, bassTrack, leadTrack, padTrack] = tracks;
-
-  putStep(kickTrack, 0, 0, 'C1', { velocity: 0.9 });
-  putStep(kickTrack, 0, 8, 'C1', { velocity: 0.86 });
-  putStep(snareTrack, 0, 4, 'C1', { velocity: 0.72 });
-  putStep(snareTrack, 0, 12, 'C1', { velocity: 0.8 });
-  for (const step of [2, 6, 10, 14]) {
-    putStep(hihatTrack, 0, step, 'C1', { gate: 0.38, velocity: step === 14 ? 0.6 : 0.48 });
-  }
-  putStep(bassTrack, 0, 0, 'C2', { gate: 1.5, velocity: 0.72 });
-  putStep(leadTrack, 0, 8, 'G4', { gate: 1, velocity: 0.74 });
-  stackStep(padTrack, 0, 0, [
-    { note: 'C4', options: { gate: 4, velocity: 0.38 } },
-    { note: 'G4', options: { gate: 4, velocity: 0.34 } },
-    { note: 'A#4', options: { gate: 4, velocity: 0.32 } },
-  ]);
-
-  return buildProject([
-    createArrangerClip(kickTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-    createArrangerClip(snareTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-    createArrangerClip(hihatTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-    createArrangerClip(bassTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-    createArrangerClip(leadTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-    createArrangerClip(padTrack.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 }),
-  ]);
+  // Lanes only, no notes. Clips cover the first pattern so anything drawn is
+  // already part of the song.
+  return buildProject(tracks.map((track) => (
+    createArrangerClip(track.id, transport, { beatLength: 16, patternIndex: 0, startBeat: 0 })
+  )));
 };
 
 export const createBeatLabProject = (projectName: string = 'Beat Lab'): Project => {
@@ -3911,3 +3923,7 @@ export const defaultNoteForTrack = (track: Track): string => {
       return 'C4';
   }
 };
+
+export const hasAnyNotes = (tracks: Track[]): boolean => tracks.some((track) => (
+  Object.values(track.patterns).some((pattern) => pattern.some((step) => step.length > 0))
+));

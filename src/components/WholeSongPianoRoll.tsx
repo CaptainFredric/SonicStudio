@@ -5,7 +5,7 @@ import { engine } from '../audio/ToneEngine';
 import { resolvePatternStepForPlayback } from '../audio/playbackResolver';
 import { useAudio } from '../context/AudioContext';
 import { NOTE_NAMES } from '../utils/notePlacement';
-import { NOTE_GATE_MIN, NOTE_GATE_MAX, snapNoteGate } from '../utils/noteEditing';
+import { NOTE_GATE_MIN, NOTE_GATE_MAX, noteGateSliderMax, snapNoteGate } from '../utils/noteEditing';
 import { TrackIcon } from '../utils/trackPersonality';
 import { MIN_ARRANGEMENT_STEPS, type ArrangementClip, type StepValue, type Track } from '../project/schema';
 
@@ -361,7 +361,7 @@ export const WholeSongPianoRoll = () => {
               <input aria-label="Selected note volume" type="range" min="0.1" max="1" step="0.01" value={selectedEvent.velocity} onChange={(event) => updatePatternStepEvent(track.id, selection.pattern, selection.step, selectedIndex, { velocity: Number(event.target.value) })} />
             </label>
             <label className="flex min-w-0 flex-col gap-1">Length {selectedEvent.gate.toFixed(2)} steps
-              <input aria-label="Selected note duration" type="range" min={NOTE_GATE_MIN} max={NOTE_GATE_MAX} step="0.125" value={selectedEvent.gate} onChange={(event) => updatePatternStepEvent(track.id, selection.pattern, selection.step, selectedIndex, { gate: Number(event.target.value) })} />
+              <input aria-label="Selected note duration" type="range" min={NOTE_GATE_MIN} max={noteGateSliderMax(selectedEvent.gate)} step="0.125" value={selectedEvent.gate} onChange={(event) => updatePatternStepEvent(track.id, selection.pattern, selection.step, selectedIndex, { gate: Number(event.target.value) })} />
             </label>
           </div>
           <p className="mt-2 text-[var(--text-secondary)]">Drag the note’s right edge to resize. Edits apply wherever this pattern repeats.</p>

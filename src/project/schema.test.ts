@@ -48,14 +48,12 @@ describe('track defaults', () => {
     expect(countPatternNotes(padTrack!.patterns)).toBeGreaterThanOrEqual(36);
   });
 
-  it('boots Blank Grid with a fuller lane set ready to sketch on immediately', () => {
+  it('opens Blank Grid with six empty lanes', () => {
     const project = createProjectFromTemplate('blank-grid');
-    const padTrack = project.tracks.find((track) => track.type === 'pad');
 
     expect(project.tracks.map((track) => track.type)).toEqual(['kick', 'snare', 'hihat', 'bass', 'lead', 'pad']);
     expect(project.arrangerClips).toHaveLength(6);
-    expect(padTrack).toBeTruthy();
-    expect(countPatternNotes(padTrack!.patterns)).toBeGreaterThanOrEqual(3);
+    for (const track of project.tracks) expect(countPatternNotes(track.patterns)).toBe(0);
   });
 
   it('ships Club Horizon and Starlight Parade as additional ready-to-play starter scenes', () => {

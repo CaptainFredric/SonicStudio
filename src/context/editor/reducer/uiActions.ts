@@ -1,5 +1,6 @@
 import type { EditorAction, EditorState } from '../editorTypes';
 import {
+  commitProject,
   ensurePinnedTrackIds,
   ensureSelectedArrangerClipId,
   ensureSelectedTrackId,
@@ -23,6 +24,17 @@ export const handleUiAction = (state: EditorState, action: EditorAction): Editor
           selectedTrackId: ensureSelectedTrackId(action.session.project, action.session.ui.selectedTrackId),
         },
       };
+
+    case 'COMMIT_SESSION': {
+      const { project, ui } = action.edit({ project: present, ui: state.ui });
+      const committed = commitProject(state, project, ui.selectedTrackId, ui.selectedArrangerClipId);
+      return committed === state
+        ? state
+        : { ...committed, ui: { ...committed.ui, activeView: ui.activeView } };
+    }
+
+    case 'RESTORE_EDITOR_STATE':
+      return action.state;
 
     case 'SET_ACTIVE_VIEW':
       return state.ui.activeView === action.view

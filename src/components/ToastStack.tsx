@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 
 export interface ToastItem {
+  action?: { label: string; run: () => void };
   detail?: string;
   id: number;
   title: string;
@@ -38,6 +39,19 @@ export const ToastStack = ({ onDismiss, toasts }: ToastStackProps) => {
                 <div className="text-sm font-semibold text-[var(--text-primary)]">{toast.title}</div>
                 {toast.detail ? (
                   <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">{toast.detail}</div>
+                ) : null}
+                {toast.action ? (
+                  <button
+                    className="control-chip mt-2 min-h-9 px-3 py-1.5 text-[12px] font-semibold"
+                    data-active="true"
+                    onClick={() => {
+                      toast.action?.run();
+                      onDismiss(toast.id);
+                    }}
+                    type="button"
+                  >
+                    {toast.action.label}
+                  </button>
                 ) : null}
               </div>
               <button

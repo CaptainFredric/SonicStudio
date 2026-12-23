@@ -4,9 +4,9 @@ import { Trash2 } from 'lucide-react';
 import { defaultNoteForTrack, type ArrangementClip, type NoteEvent, type SampleSliceMemory, type Track } from '../../../../project/schema';
 import {
   NOTE_GATE_FINE_STEP,
-  NOTE_GATE_MAX,
   NOTE_GATE_MIN,
   clampNoteGate,
+  noteGateSliderMax,
 } from '../../../../utils/noteEditing';
 import { shiftNote } from '../../noteUtils';
 import { NoteDetailEditor } from './NoteDetailEditor';
@@ -117,7 +117,7 @@ const SampleSliceEditor = ({
         <input
           className="w-full"
           disabled={selectedPhraseStep.length === 0}
-          max={NOTE_GATE_MAX}
+          max={noteGateSliderMax(selectedPhraseStep[0]?.gate ?? 1)}
           min={NOTE_GATE_MIN}
           onChange={(event) => updateClipPatternStepEvent(
             selectedClip.id,
@@ -265,7 +265,7 @@ const DrumStepEditor = ({
         </div>
         <input
           className="w-full"
-          max={NOTE_GATE_MAX}
+          max={noteGateSliderMax(gate)}
           min={NOTE_GATE_MIN}
           onChange={(event) => setHit({ gate: clampNoteGate(Number(event.target.value)) })}
           step={NOTE_GATE_FINE_STEP}
