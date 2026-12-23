@@ -1,322 +1,73 @@
-# SonicStudio Architecture Guide
+# SonicStudio architecture
 
-## System Overview
+SonicStudio is a static web app. React draws it, Tone.js makes the sound, and everything a person creates stays in their browser. There is no server, database, account system, or analytics.
 
-SonicStudio is a client-server web application for digital audio production. It consists of:
-
-1. **Frontend**: React-based web UI
-2. **Backend**: Express.js API server
-3. **Audio Engine**: Tone.js for synthesis and audio processing
-
-## Architecture Diagram
+## How an edit becomes sound
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Browser Environment                       │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │                    React Application                     │   │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌────────────────┐ │   │
-│  │  │  Components  │  │    Hooks     │  │ Zustand Store  │ │   │
-│  │  │              │  │              │  │                │ │   │
-│  │  │ Sequencer    │  │ useProject   │  │ projectStore   │ │   │
-│  │  │ Piano        │  │ useAudio     │  │ trackStore     │ │   │
-│  │  │ Mixer        │  └──────────────┘  │ uiStore        │ │   │
-│  │  │ Effects      │                    └────────────────┘ │   │
-│  │  └──────────────┘                                       │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│           │                                  │                   │
-│           ▼                                  ▼                   │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │               Web Audio API Context                      │   │
-│  │  ┌────────────────────────────────────────────────────┐  │   │
-│  │  │              Tone.js Layer                         │  │   │
-│  │  │  ┌──────────┐  ┌────────────┐  ┌──────────────┐   │  │   │
-│  │  │  │ Synths   │  │ Samplers   │  │ Effects      │   │  │   │
-│  │  │  │ Drum Kit │  │ Effects    │  │ Mixer        │   │  │   │
-│  │  │  └──────────┘  └────────────┘  └──────────────┘   │  │   │
-│  │  └────────────────────────────────────────────────────┘  │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│           │                                                      │
-│           ▼                                                      │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │           Audio Output (Speaker/Headphones)             │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-           │                          │
-           │ HTTP/WebSocket           │ CORS
-           ▼                          ▼
-┌────────────────────────────────────────────┐
-│          Express.js Backend Server         │
-│  ┌──────────────────────────────────────┐  │
-│  │         API Routes                   │  │
-│  │  POST /api/projects/save             │  │
-│  │  GET  /api/projects/:id              │  │
-│  │  POST /api/projects/:id/render       │  │
-│  │  POST /api/projects/:id/share        │  │
-│  │  POST /api/analytics/track           │  │
-│  └──────────────────────────────────────┘  │
-│           │                                │
-│           ▼                       ▼        │
-│  ┌──────────────────┐  ┌─────────────────┐│
-│  │  File System     │  │  Database       ││
-│  │  Storage         │  │  (PostgreSQL/   ││
-│  │  (projects/)     │  │   MongoDB)      ││
-│  └──────────────────┘  └─────────────────┘│
-└────────────────────────────────────────────┘
+component -> action -> editor reducer -> new Project -> ToneEngine -> speakers
+                                              |
+                                              +-> saved to localStorage
 ```
 
-## Data Flow
+- **Project** (`src/project/schema.ts`) is plain, serializable data: tracks, patterns, notes, arrangement, mixer, transport. `normalizeProject` repairs anything loaded from storage or a file. `migrations.ts` upgrades older versions first.
+- **Editor state** (`src/context/editor`) holds the project inside `{ past, present, future }`, so undo is a matter of swapping snapshots. View state such as the selected track lives beside it and is not undoable.
+- **ToneEngine** (`src/audio/ToneEngine.ts`) reads the current project and schedules it. It never edits it.
 
-### 1. Project Creation
-```
-User Input → State Update → Save to LocalStorage → Upload to Backend → Database
-```
+## Provider and controllers
 
-### 2. Audio Playback
-```
-Project State → Schedule Notes → Tone.js → Web Audio → Output
-```
+`src/context/AudioContext.tsx` joins the pieces and exposes them as hooks. The work is in smaller controllers:
 
-### 3. Export Process
-```
-Project Data → Audio Rendering → Format Encoding → File Download
-```
+| File | Owns |
+|---|---|
+| `editor/reducer/*` | Every change to a project, grouped by area |
+| `editor/editorDispatchers.ts` | Typed functions that send actions |
+| `editor/sessionController.ts` | Opening, importing, restoring, and replacing projects |
+| `editor/transportController.ts` | Play, stop, note previews, recording the mix |
+| `editor/renderController.ts` | WAV bounces, stems, MIDI export, bounce history |
+| `editor/keyboardShortcuts.ts` | Global shortcuts |
 
-## Component Structure
+Two rules keep people's work safe:
 
-### Core Components
+1. **Every path that replaces the open project goes through `replaceProject` in `sessionController.ts`.** It saves a recovery point when there is work to lose and lets the interface offer "Bring it back". Do not dispatch `HYDRATE_SESSION` from a component.
+2. **A change made of several edits uses `COMMIT_SESSION`.** Pass a function from session to session. It lands as one undo step.
 
-```
-App.tsx
-├── Header
-│   ├── ProjectName
-│   ├── BPM Controller
-│   └── Controls (Play, Stop, Record)
-├── Main Content
-│   ├── Sequencer
-│   │   ├── Track List
-│   │   │   └── TrackRow (multiple)
-│   │   │       ├── TrackHeader
-│   │   │       └── PianoRoll
-│   │   └── TimelineRuler
-│   ├── Piano Roll
-│   │   ├── Notes Grid
-│   │   └── Note Editor
-│   └── Mixer
-│       ├── MasterChannel
-│       ├── TrackChannels (multiple)
-│       └── EffectsRack
-└── Right Sidebar
-    ├── InstrumentSelector
-    ├── EffectsPanel
-    └── ProjectSettings
-```
-
-## State Management (Zustand)
-
-### Project Store
-```typescript
-{
-  projectId: string
-  projectName: string
-  tracks: Track[]
-  masterBus: MasterBus
-  projectSettings: ProjectSettings
-}
-```
-
-### Playback Store
-```typescript
-{
-  isPlaying: boolean
-  currentTime: number
-  bpm: number
-  timeSignature: TimeSignature
-}
-```
-
-### UI Store
-```typescript
-{
-  selectedTrack: string | null
-  selectedNote: string | null
-  zoomLevel: number
-  viewMode: 'piano' | 'drum' | 'list'
-}
-```
-
-## Audio Processing Pipeline
+## Recording and transcription
 
 ```
-Input (MIDI / Automation)
-    ↓
-Note Scheduler (Schedule at precise time)
-    ↓
-Instrument (Synth / Sampler)
-    ↓
-Track Effects (EQ, Compression, etc.)
-    ↓
-Mixer (Pan, Volume)
-    ↓
-Master Effects (Reverb, Delay, Limiter)
-    ↓
-Compressor (Prevent clipping)
-    ↓
-Audio Output
+microphone -> AudioRecorder -> Blob --+-> saved recordings (IndexedDB)
+                                      +-> recordingInstrument -> sample lane (the original sound)
+                                      +-> songTranscription -> notes -> synth lane (a recreation)
 ```
 
-## API Contract
+| File | Purpose |
+|---|---|
+| `services/audioRecording.ts` | Records, measures, and suggests synth voices. Keeps the audio if the microphone disconnects |
+| `services/recordingInstrument.ts` | Trims and levels a recording, finds its pitch, encodes it for a sample lane |
+| `services/songTranscription.ts` | Turns one melody line into notes. Runs in `audio/songTranscription.worker.ts` |
+| `services/captureLanes.ts` | Pure functions that add those results to a session |
+| `services/vocalTakeLibrary.ts` | Stores recordings in IndexedDB |
+| `components/AudioCapture.tsx`, `components/SongTranscriber.tsx` | The two dialogs |
 
-### REST Endpoints
+The transcriber keeps when each note was heard in seconds. Steps are worked out from those seconds, so changing the tempo moves notes on the grid without listening again. `docs/pitch-accuracy-review.md` records how well it works and where it fails.
 
-#### Projects
-```
-POST /api/projects/save
-  Request: { name, data, tags?, isPublic? }
-  Response: { id, url, createdAt }
+"Record mix" in the transport is separate. It records what the studio is playing and downloads it.
 
-GET /api/projects/:id
-  Response: ProjectData
+## What is stored, and where
 
-GET /api/projects?limit=20&offset=0
-  Response: [ { id, name, createdAt, url } ]
+| Data | Place |
+|---|---|
+| Open project, recovery points, saved sessions, captured notes, preferences | localStorage, keys starting `sonicstudio:` |
+| Custom sample audio | Inside the project, as a data URL of up to 1.5 MB |
+| Recordings kept from the microphone | IndexedDB, `sonicstudio-vocal-takes` |
+| Shared project | Compressed into the link itself. Nothing is uploaded |
 
-POST /api/projects/:id/share
-  Request: { expiresInDays? }
-  Response: { shareLink, token, expiresAt }
+localStorage usually holds about 5 MB per site, so several embedded samples can fill it. Clearing site data deletes all of this. A session file is the only backup outside the browser. Kept recordings are not part of a session file, though a recording turned into an instrument is.
 
-POST /api/projects/:id/render
-  Request: { format, quality? }
-  Response: { downloadUrl, size, duration }
-```
+## Export
 
-#### Analytics
-```
-POST /api/analytics/track
-  Request: { type, data, timestamp }
-  Response: { recorded: true }
-```
+WAV (mix and stems), MIDI, and session JSON. `utils/export.ts` lists MP3, FLAC, and OGG as formats, but they return an "unsupported" result. "Record mix" saves in whatever format the browser records.
 
-## Export Format Support
+## Loading
 
-### Audio Formats
-- **MIDI**: Compatibility with all DAWs
-- **WAV**: Full fidelity, configurable bit depth
-- **MP3**: Compressed, streaming-friendly
-- **FLAC**: Lossless compression
-- **OGG**: Open-source format
-
-### Metadata Formats
-- **JSON**: Complete project data
-
-## Performance Considerations
-
-### Frontend Optimization
-- Code splitting with route-based lazy loading
-- Virtualized lists for large note sequences
-- Memoized components to prevent unnecessary re-renders
-- Web Workers for heavy computations
-
-### Backend Optimization
-- Connection pooling for database
-- Caching layer for frequently accessed projects
-- Background job queue for rendering and exports
-- Gzip compression for API responses
-
-### Audio Engine
-- Efficient scheduling to minimize garbage collection
-- Tone.js abstracts Web Audio complexity
-- Sample rate matching to reduce interpolation
-- Polyphony limits to prevent resource exhaustion
-
-## Security Considerations
-
-1. **Authentication**: JWT tokens for API access
-2. **Authorization**: Role-based access control (RBAC)
-3. **Input Validation**: Zod schemas for all API inputs
-4. **CORS**: Configured for specific origins
-5. **Rate Limiting**: Per-user API rate limits
-6. **File Size Limits**: Max project and export sizes
-7. **HTTPS**: All production connections encrypted
-
-## Scalability Strategies
-
-### Horizontal Scaling
-- Load balancer for API servers
-- Stateless backend design
-- Separate render/export microservice
-
-### Vertical Scaling
-- Database indexing for faster queries
-- Redis caching layer
-- CDN for static assets
-
-### Database Optimization
-- Partitioning large project collections
-- Archival strategy for old projects
-- Read replicas for analytics
-
-## Future Architecture Considerations
-
-1. **WebSocket Support**: Real-time collaboration
-2. **Service Workers**: Offline functionality
-3. **Audio Workers**: Dedicated threads for audio processing
-4. **Plugin System**: Third-party synths and effects
-5. **Cloud Storage**: S3-compatible storage for renders
-6. **Message Queue**: Redis/RabbitMQ for async tasks
-
-## Technology Stack
-
-### Frontend
-- **Framework**: React 19
-- **Audio**: Tone.js 15
-- **State**: Zustand
-- **Styling**: Tailwind CSS
-- **Bundler**: Vite
-- **Type Safety**: TypeScript 5.8
-
-### Backend
-- **Runtime**: Node.js 18+
-- **Framework**: Express.js
-- **Database**: PostgreSQL or MongoDB
-- **Cache**: Redis
-- **Process Manager**: PM2
-
-### Infrastructure
-- **Hosting**: Vercel/Netlify (Frontend), AWS/DigitalOcean (Backend)
-- **CDN**: CloudFlare or AWS CloudFront
-- **Monitoring**: Sentry, New Relic
-- **CI/CD**: GitHub Actions
-
-## Module Dependencies
-
-```
-src/
-├── components/
-│   └── Dependencies: React, Tone.js, Zustand
-├── hooks/
-│   └── Dependencies: Web Audio API, Context
-├── utils/
-│   ├── export.ts → Audio codecs
-│   ├── midi.ts → MIDI parsing/generation
-│   └── audio.ts → Tone.js wrappers
-├── store/
-│   └── Dependencies: Zustand
-└── server/
-    └── Dependencies: Express, Database drivers
-```
-
-## Debugging Guide
-
-### Common Issues
-
-1. **Audio not playing**: Check Web Audio API context state
-2. **Export failures**: Verify file system permissions and codec support
-3. **State sync**: Ensure Zustand actions are dispatched correctly
-4. **Performance drops**: Profile with DevTools, check for memory leaks
-
-### Tools
-- Chrome DevTools for frontend debugging
-- WaveForm for audio visualization
-- Postman for API testing
-- Advanced Profiler for performance analysis
+The Library, dialogs, mixer, sequencer, and piano roll load when first opened. `src/app/routeController.ts` decides what a link or a returning visit opens. A service worker in `public/` caches the production build.
